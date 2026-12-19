@@ -1,0 +1,71 @@
+# Local handoff / private notes / machine-specific agent configs & skills
+HANDOFF.md
+.agents/plugins/
+.agents/skills/
+
+# Original commercial game archives, binaries, and extracted assets (NEVER COMMIT)
+*.xapk
+*.apk
+*.aab
+*.obb
+*.so
+*.dex
+*.dat
+*.ogg
+assets/
+!.agents/**/assets/
+!.agents/**/assets/**
+!/tools/assets/
+!/tools/assets/**
+rawfile/
+libs/
+.work/
+unpacked/
+extracted/
+
+# Build outputs & HarmonyOS / DevEco Studio generated artifacts
+build/
+!tools/build/
+!tools/build/**
+.hvigor/
+.test/
+.cxx/
+.preview/
+.idea/
+.clang-tidy
+.clangd
+oh_modules/
+node_modules/
+hvigor-config.json5.bak
+local.properties
+*.hap
+*.har
+*.hsp
+*.app
+*.pack
+
+# Signing & certificates (local only)
+.sign/
+sign-config.json5
+*.p12
+*.cer
+*.p7b
+*.csr
+*.keystore
+*.jks
+material/
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# OS & editor temp files
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.swp

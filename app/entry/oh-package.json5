@@ -1,0 +1,11 @@
+{
+  "name": "entry",
+  "version": "0.2.0",
+  "description": "Entry HAP shell for Inotia 4 HarmonyOS 6 port.",
+  "main": "",
+  "author": "",
+  "license": "",
+  "dependencies": {
+    "libinotia4_shell.so": "file:./src/main/cpp/types/libinotia4_shell"
+  }
+}

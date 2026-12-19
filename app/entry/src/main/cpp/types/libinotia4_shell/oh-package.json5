@@ -1,0 +1,6 @@
+{
+  "name": "libinotia4_shell.so",
+  "types": "./index.d.ts",
+  "version": "0.2.0",
+  "description": "Type declarations for the Inotia 4 HarmonyOS 6 NDK shell library."
+}

@@ -1,0 +1,1000 @@
+#include "bridge/gles_shim/gles_shim.h"
+
+#include <GLES2/gl2.h>
+#include <hilog/log.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <mutex>
+#include <string_view>
+#include <vector>
+
+#include "bridge/gles_shim/gles_enums.h"
+#include "bridge/gles_shim/gles_state_machine.h"
+#include "bridge/gles_shim/gles_symbol_table.h"
+#include "core/fixed_point.h"
+
+#undef LOG_DOMAIN
+#undef LOG_TAG
+#define LOG_DOMAIN 0x0000
+#define LOG_TAG "Inotia4GlesShim"
+
+namespace inotia4::bridge::gles_shim {
+namespace {
+
+using GLclampx = GLfixed;
+
+// GLES 1.1 -> 2.0 generic shader:
+// Emulates fixed-function MVP transform, point sprite size, constant-vs-array color,
+// two texture units (GL_TEXTURE0 + GL_TEXTURE1) with per-unit texture matrix,
+// 4 glTexEnv modes (MODULATE/REPLACE/ADD/DECAL), and glAlphaFunc discard.
+constexpr char kVertexShaderSrc[] = R"(
+#version 100
+attribute vec4 aPosition;
+attribute vec4 aColor;
+attribute vec2 aTexCoord;
+attribute vec2 aTexCoord1;
+uniform mat4 uMVP;
+uniform mat4 uTexMatrix;
+uniform mat4 uTexMatrix1;
+uniform float uPointSize;
+uniform int uUseColorArray;
+uniform vec4 uCurrentColor;
+varying vec4 vColor;
+varying vec2 vTexCoord;
+varying vec2 vTexCoord1;
+void main() {
+    gl_Position = uMVP * aPosition;
+    gl_PointSize = uPointSize;
+    vColor = (uUseColorArray != 0) ? aColor : uCurrentColor;
+    vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vTexCoord1 = (uTexMatrix1 * vec4(aTexCoord1, 0.0, 1.0)).xy;
+}
+)";
+
+constexpr char kFragmentShaderSrc[] = R"(
+#version 100
+precision mediump float;
+uniform int uUseTexture;
+uniform int uTexIsAlpha;
+uniform sampler2D uTexture;
+uniform int uTexEnvMode;
+uniform int uUseTexture1;
+uniform int uTex1IsAlpha;
+uniform sampler2D uTexture1;
+uniform int uTexEnvMode1;
+uniform int uAlphaTestEnabled;
+uniform int uAlphaFunc;
+uniform float uAlphaRef;
+varying vec4 vColor;
+varying vec2 vTexCoord;
+varying vec2 vTexCoord1;
+
+vec4 applyTexEnv(vec4 prev, vec4 tex, int isAlpha, int mode) {
+    if (isAlpha != 0) {
+        // OpenGL ES 1.1 Table 3.18: GL_ALPHA textures preserve prev.rgb across texEnv modes.
+        return vec4(prev.rgb, (mode == 1) ? tex.a : (prev.a * tex.a));
+    }
+    if (mode == 1) {
+        return tex;
+    }
+    if (mode == 2) {
+        return vec4(clamp(prev.rgb + tex.rgb, 0.0, 1.0), prev.a * tex.a);
+    }
+    if (mode == 3) {
+        return vec4(mix(prev.rgb, tex.rgb, tex.a), prev.a);
+    }
+    return prev * tex;
+}
+
+void main() {
+    vec4 color = vColor;
+    if (uUseTexture != 0) {
+        color = applyTexEnv(color, texture2D(uTexture, vTexCoord), uTexIsAlpha, uTexEnvMode);
+    }
+    if (uUseTexture1 != 0) {
+        color = applyTexEnv(color, texture2D(uTexture1, vTexCoord1), uTex1IsAlpha, uTexEnvMode1);
+    }
+    if (uAlphaTestEnabled != 0) {
+        bool pass = true;
+        if (uAlphaFunc == 0) pass = false;
+        else if (uAlphaFunc == 1) pass = (color.a < uAlphaRef);
+        else if (uAlphaFunc == 2) pass = (color.a == uAlphaRef);
+        else if (uAlphaFunc == 3) pass = (color.a <= uAlphaRef);
+        else if (uAlphaFunc == 4) pass = (color.a > uAlphaRef);
+        else if (uAlphaFunc == 5) pass = (color.a != uAlphaRef);
+        else if (uAlphaFunc == 6) pass = (color.a >= uAlphaRef);
+        if (!pass) {
+            discard;
+        }
+    }
+    gl_FragColor = color;
+}
+)";
+
+struct ShaderCache {
+    GLuint program = 0;
+    GLint aPosition = -1;
+    GLint aColor = -1;
+    GLint aTexCoord = -1;
+    GLint aTexCoord1 = -1;
+    GLint uMVP = -1;
+    GLint uTexMatrix = -1;
+    GLint uTexMatrix1 = -1;
+    GLint uPointSize = -1;
+    GLint uUseColorArray = -1;
+    GLint uCurrentColor = -1;
+    GLint uUseTexture = -1;
+    GLint uTexIsAlpha = -1;
+    GLint uTexture = -1;
+    GLint uTexEnvMode = -1;
+    GLint uUseTexture1 = -1;
+    GLint uTex1IsAlpha = -1;
+    GLint uTexture1 = -1;
+    GLint uTexEnvMode1 = -1;
+    GLint uAlphaTestEnabled = -1;
+    GLint uAlphaFunc = -1;
+    GLint uAlphaRef = -1;
+    GLuint testTexture = 0;
+};
+
+std::mutex g_shimMutex;
+GlesStateMachine g_state;
+ShaderCache g_shader;
+std::atomic<bool> g_frameDirty{false};
+
+GLuint CompileShader(GLenum type, const char* source) {
+    const GLuint shader = ::glCreateShader(type);
+    if (shader == 0) {
+        return 0;
+    }
+    ::glShaderSource(shader, 1, &source, nullptr);
+    ::glCompileShader(shader);
+    GLint compiled = GL_FALSE;
+    ::glGetShaderiv(shader, GL_COMPILE_STATUS, &compiled);
+    if (compiled == GL_FALSE) {
+        char logBuf[512]{};
+        ::glGetShaderInfoLog(shader, sizeof(logBuf), nullptr, logBuf);
+        OH_LOG_ERROR(LOG_APP, "Shader compile failed (type=0x%{public}x): %{public}s",
+                     type, logBuf);
+        ::glDeleteShader(shader);
+        return 0;
+    }
+    return shader;
+}
+
+bool EnsureShaderProgram() {
+    if (g_shader.program != 0 && ::glIsProgram(g_shader.program) == GL_TRUE) {
+        return true;
+    }
+    g_shader = ShaderCache{};
+
+    const GLuint vs = CompileShader(GL_VERTEX_SHADER, kVertexShaderSrc);
+    const GLuint fs = CompileShader(GL_FRAGMENT_SHADER, kFragmentShaderSrc);
+    if (vs == 0 || fs == 0) {
+        if (vs != 0) ::glDeleteShader(vs);
+        if (fs != 0) ::glDeleteShader(fs);
+        return false;
+    }
+
+    const GLuint prog = ::glCreateProgram();
+    if (prog == 0) {
+        ::glDeleteShader(vs);
+        ::glDeleteShader(fs);
+        return false;
+    }
+    ::glAttachShader(prog, vs);
+    ::glAttachShader(prog, fs);
+    ::glBindAttribLocation(prog, 0, "aPosition");
+    ::glBindAttribLocation(prog, 1, "aColor");
+    ::glBindAttribLocation(prog, 2, "aTexCoord");
+    ::glBindAttribLocation(prog, 3, "aTexCoord1");
+    ::glLinkProgram(prog);
+    ::glDeleteShader(vs);
+    ::glDeleteShader(fs);
+
+    GLint linked = GL_FALSE;
+    ::glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+    if (linked == GL_FALSE) {
+        char logBuf[512]{};
+        ::glGetProgramInfoLog(prog, sizeof(logBuf), nullptr, logBuf);
+        OH_LOG_ERROR(LOG_APP, "Program link failed: %{public}s", logBuf);
+        ::glDeleteProgram(prog);
+        return false;
+    }
+
+    g_shader.program = prog;
+    g_shader.aPosition = ::glGetAttribLocation(prog, "aPosition");
+    g_shader.aColor = ::glGetAttribLocation(prog, "aColor");
+    g_shader.aTexCoord = ::glGetAttribLocation(prog, "aTexCoord");
+    g_shader.aTexCoord1 = ::glGetAttribLocation(prog, "aTexCoord1");
+    g_shader.uMVP = ::glGetUniformLocation(prog, "uMVP");
+    g_shader.uTexMatrix = ::glGetUniformLocation(prog, "uTexMatrix");
+    g_shader.uTexMatrix1 = ::glGetUniformLocation(prog, "uTexMatrix1");
+    g_shader.uPointSize = ::glGetUniformLocation(prog, "uPointSize");
+    g_shader.uUseColorArray = ::glGetUniformLocation(prog, "uUseColorArray");
+    g_shader.uCurrentColor = ::glGetUniformLocation(prog, "uCurrentColor");
+    g_shader.uUseTexture = ::glGetUniformLocation(prog, "uUseTexture");
+    g_shader.uTexIsAlpha = ::glGetUniformLocation(prog, "uTexIsAlpha");
+    g_shader.uTexture = ::glGetUniformLocation(prog, "uTexture");
+    g_shader.uTexEnvMode = ::glGetUniformLocation(prog, "uTexEnvMode");
+    g_shader.uUseTexture1 = ::glGetUniformLocation(prog, "uUseTexture1");
+    g_shader.uTex1IsAlpha = ::glGetUniformLocation(prog, "uTex1IsAlpha");
+    g_shader.uTexture1 = ::glGetUniformLocation(prog, "uTexture1");
+    g_shader.uTexEnvMode1 = ::glGetUniformLocation(prog, "uTexEnvMode1");
+    g_shader.uAlphaTestEnabled = ::glGetUniformLocation(prog, "uAlphaTestEnabled");
+    g_shader.uAlphaFunc = ::glGetUniformLocation(prog, "uAlphaFunc");
+    g_shader.uAlphaRef = ::glGetUniformLocation(prog, "uAlphaRef");
+    return true;
+}
+
+int EncodeTexEnvMode(uint32_t mode) {
+    switch (mode) {
+        case gl_const::kReplace: return 1;
+        case gl_const::kAdd: return 2;
+        case gl_const::kDecal: return 3;
+        case gl_const::kModulate:
+        default: return 0;
+    }
+}
+
+int EncodeAlphaFunc(uint32_t func) {
+    if (func >= gl_const::kNever && func <= gl_const::kAlways) {
+        return static_cast<int>(func - gl_const::kNever);
+    }
+    return 7; // GL_ALWAYS
+}
+
+size_t TypeByteSize(uint32_t type) {
+    switch (type) {
+        case gl_const::kByte:
+        case gl_const::kUnsignedByte:
+            return 1;
+        case gl_const::kShort:
+        case gl_const::kUnsignedShort:
+            return 2;
+        case gl_const::kFloat:
+        case gl_const::kFixed:
+        default:
+            return 4;
+    }
+}
+
+const void* OffsetVertexPointer(
+    const VertexArrayDesc& arr,
+    size_t vertexStart) {
+    if (arr.pointer == nullptr || vertexStart == 0) {
+        return arr.pointer;
+    }
+    const size_t step = (arr.stride > 0)
+        ? static_cast<size_t>(arr.stride)
+        : static_cast<size_t>(arr.size) * TypeByteSize(arr.type);
+    return static_cast<const uint8_t*>(arr.pointer) + vertexStart * step;
+}
+
+void BindVertexAttrib(
+    GLint loc,
+    const VertexArrayDesc& arr,
+    size_t vertexStart,
+    size_t vertexCount,
+    bool normalizeNonFloat,
+    std::vector<float>* scratch) {
+    if (loc < 0 || !arr.enabled || arr.pointer == nullptr) {
+        return;
+    }
+    const void* ptr = OffsetVertexPointer(arr, vertexStart);
+    ::glEnableVertexAttribArray(static_cast<GLuint>(loc));
+    if (arr.type == gl_const::kFixed) {
+        // Convert GLES 1.1 16.16 fixed-point vertices/UVs to tightly packed GL_FLOAT.
+        ConvertFixedAttributesToFloat(ptr, arr.size, arr.stride, vertexCount, scratch);
+        ::glVertexAttribPointer(static_cast<GLuint>(loc), arr.size, GL_FLOAT, GL_FALSE, 0, scratch->data());
+    } else {
+        const GLboolean normalized =
+            (normalizeNonFloat && arr.type != gl_const::kFloat) ? GL_TRUE : GL_FALSE;
+        ::glVertexAttribPointer(
+            static_cast<GLuint>(loc),
+            arr.size,
+            static_cast<GLenum>(arr.type),
+            normalized,
+            arr.stride,
+            ptr);
+    }
+}
+
+struct ScopedAttribBindings {
+    GLint posLoc = -1;
+    GLint colLoc = -1;
+    GLint texLoc = -1;
+    GLint tex1Loc = -1;
+    bool posBound = false;
+    bool colBound = false;
+    bool texBound = false;
+    bool tex1Bound = false;
+
+    ~ScopedAttribBindings() {
+        if (posBound && posLoc >= 0) ::glDisableVertexAttribArray(static_cast<GLuint>(posLoc));
+        if (colBound && colLoc >= 0) ::glDisableVertexAttribArray(static_cast<GLuint>(colLoc));
+        if (texBound && texLoc >= 0) ::glDisableVertexAttribArray(static_cast<GLuint>(texLoc));
+        if (tex1Bound && tex1Loc >= 0) ::glDisableVertexAttribArray(static_cast<GLuint>(tex1Loc));
+    }
+};
+
+void ApplyDrawUniforms(const DrawStateSnapshot& snap) {
+    ::glUseProgram(g_shader.program);
+    if (g_shader.uMVP >= 0) {
+        ::glUniformMatrix4fv(g_shader.uMVP, 1, GL_FALSE, snap.mvp.m.data());
+    }
+    if (g_shader.uTexMatrix >= 0) {
+        ::glUniformMatrix4fv(g_shader.uTexMatrix, 1, GL_FALSE, snap.texMatrix.m.data());
+    }
+    if (g_shader.uTexMatrix1 >= 0) {
+        ::glUniformMatrix4fv(g_shader.uTexMatrix1, 1, GL_FALSE, snap.texMatrix1.m.data());
+    }
+    if (g_shader.uPointSize >= 0) {
+        ::glUniform1f(g_shader.uPointSize, snap.pointSize);
+    }
+    if (g_shader.uUseColorArray >= 0) {
+        ::glUniform1i(g_shader.uUseColorArray, snap.useColorArray ? 1 : 0);
+    }
+    if (g_shader.uCurrentColor >= 0) {
+        ::glUniform4fv(g_shader.uCurrentColor, 1, snap.currentColor.data());
+    }
+    if (g_shader.uUseTexture >= 0) {
+        ::glUniform1i(g_shader.uUseTexture, snap.useTexture ? 1 : 0);
+    }
+    if (g_shader.uTexIsAlpha >= 0) {
+        ::glUniform1i(g_shader.uTexIsAlpha, snap.textureIsAlpha ? 1 : 0);
+    }
+    if (g_shader.uTexture >= 0) {
+        ::glUniform1i(g_shader.uTexture, 0);
+    }
+    if (g_shader.uTexEnvMode >= 0) {
+        ::glUniform1i(g_shader.uTexEnvMode, EncodeTexEnvMode(snap.texEnvMode));
+    }
+    if (g_shader.uUseTexture1 >= 0) {
+        ::glUniform1i(g_shader.uUseTexture1, snap.useTexture1 ? 1 : 0);
+    }
+    if (g_shader.uTex1IsAlpha >= 0) {
+        ::glUniform1i(g_shader.uTex1IsAlpha, snap.texture1IsAlpha ? 1 : 0);
+    }
+    if (g_shader.uTexture1 >= 0) {
+        ::glUniform1i(g_shader.uTexture1, 1);
+    }
+    if (g_shader.uTexEnvMode1 >= 0) {
+        ::glUniform1i(g_shader.uTexEnvMode1, EncodeTexEnvMode(snap.texEnvMode1));
+    }
+    if (g_shader.uAlphaTestEnabled >= 0) {
+        ::glUniform1i(g_shader.uAlphaTestEnabled, snap.alphaTestEnabled ? 1 : 0);
+    }
+    if (g_shader.uAlphaFunc >= 0) {
+        ::glUniform1i(g_shader.uAlphaFunc, EncodeAlphaFunc(snap.alphaFunc));
+    }
+    if (g_shader.uAlphaRef >= 0) {
+        ::glUniform1f(g_shader.uAlphaRef, snap.alphaRef);
+    }
+}
+
+// --- 58 GLES 1.1 -> 2.0 Shim C Entrypoints ---
+
+void ShimActiveTexture(GLenum texture) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.ActiveTexture(texture);
+    }
+    ::glActiveTexture(texture);
+}
+
+void ShimAlphaFunc(GLenum func, GLclampf ref) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.AlphaFunc(func, ref);
+}
+
+void ShimBindTexture(GLenum target, GLuint texture) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.BindTexture(target, texture);
+    }
+    ::glBindTexture(target, texture);
+}
+
+void ShimBlendFunc(GLenum sfactor, GLenum dfactor) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.BlendFunc(sfactor, dfactor);
+    }
+    ::glBlendFunc(sfactor, dfactor);
+}
+
+void ShimClear(GLbitfield mask) {
+    ::glClear(mask);
+    MarkFrameDirty();
+}
+
+void ShimClearColor(GLclampf red, GLclampf green, GLclampf blue, GLclampf alpha) {
+    ::glClearColor(red, green, blue, alpha);
+}
+
+void ShimClearColorx(GLclampx red, GLclampx green, GLclampx blue, GLclampx alpha) {
+    ::glClearColor(
+        core::FixedToFloat(red),
+        core::FixedToFloat(green),
+        core::FixedToFloat(blue),
+        core::FixedToFloat(alpha));
+}
+
+void ShimClientActiveTexture(GLenum texture) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.ClientActiveTexture(texture);
+}
+
+void ShimColor4x(GLfixed red, GLfixed green, GLfixed blue, GLfixed alpha) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Color4x(red, green, blue, alpha);
+}
+
+void ShimColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.ColorPointer(size, type, stride, pointer);
+}
+
+void ShimCompressedTexImage2D(
+    GLenum target, GLint level, GLenum internalformat,
+    GLsizei width, GLsizei height, GLint border, GLsizei imageSize, const GLvoid* data) {
+    ::glCompressedTexImage2D(target, level, internalformat, width, height, border, imageSize, data);
+}
+
+void ShimCopyTexImage2D(
+    GLenum target, GLint level, GLenum internalformat,
+    GLint x, GLint y, GLsizei width, GLsizei height, GLint border) {
+    ::glCopyTexImage2D(target, level, internalformat, x, y, width, height, border);
+}
+
+void ShimCopyTexSubImage2D(
+    GLenum target, GLint level, GLint xoffset, GLint yoffset,
+    GLint x, GLint y, GLsizei width, GLsizei height) {
+    ::glCopyTexSubImage2D(target, level, xoffset, yoffset, x, y, width, height);
+}
+
+void ShimDeleteTextures(GLsizei n, const GLuint* textures) {
+    if (n > 0 && textures != nullptr) {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.DeleteTextures(static_cast<size_t>(n), textures);
+    }
+    ::glDeleteTextures(n, textures);
+}
+
+void ShimDepthMask(GLboolean flag) {
+    ::glDepthMask(flag);
+}
+
+void ShimDisable(GLenum cap) {
+    CapRouting routing = CapRouting::kUnsupported;
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        routing = g_state.SetCapability(cap, false);
+    }
+    if (routing == CapRouting::kPassThrough) {
+        ::glDisable(cap);
+    }
+}
+
+void ShimDisableClientState(GLenum array) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.DisableClientState(array);
+}
+
+template <typename DrawFn>
+void ExecuteDrawCall(size_t vertexStart, size_t vertexCount, DrawFn&& drawFn) {
+    if (vertexCount == 0) {
+        return;
+    }
+    DrawStateSnapshot snap;
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        snap = g_state.BuildDrawState();
+    }
+    if (!snap.vertexArray.enabled || snap.vertexArray.pointer == nullptr) {
+        return;
+    }
+    if (!EnsureShaderProgram()) {
+        return;
+    }
+
+    ApplyDrawUniforms(snap);
+
+    std::vector<float> posScratch;
+    std::vector<float> colScratch;
+    std::vector<float> texScratch;
+    std::vector<float> tex1Scratch;
+    ScopedAttribBindings bindings{
+        g_shader.aPosition, g_shader.aColor, g_shader.aTexCoord, g_shader.aTexCoord1};
+
+    BindVertexAttrib(g_shader.aPosition, snap.vertexArray, vertexStart, vertexCount, false, &posScratch);
+    bindings.posBound = (g_shader.aPosition >= 0);
+    if (snap.useColorArray && g_shader.aColor >= 0) {
+        BindVertexAttrib(g_shader.aColor, snap.colorArray, vertexStart, vertexCount, true, &colScratch);
+        bindings.colBound = true;
+    }
+    if (snap.useTexture && g_shader.aTexCoord >= 0) {
+        BindVertexAttrib(g_shader.aTexCoord, snap.texCoordArray, vertexStart, vertexCount, false, &texScratch);
+        bindings.texBound = true;
+    }
+    if (snap.useTexture1 && g_shader.aTexCoord1 >= 0) {
+        BindVertexAttrib(g_shader.aTexCoord1, snap.texCoordArray1, vertexStart, vertexCount, false, &tex1Scratch);
+        bindings.tex1Bound = true;
+    }
+
+    drawFn();
+    MarkFrameDirty();
+}
+
+void ShimDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    if (count <= 0 || first < 0) {
+        return;
+    }
+    ExecuteDrawCall(static_cast<size_t>(first), static_cast<size_t>(count), [mode, count]() {
+        ::glDrawArrays(mode, 0, count);
+    });
+}
+
+void ShimDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
+    if (count <= 0 || indices == nullptr) {
+        return;
+    }
+    const size_t vertCount = MaxElementIndex(indices, type, count) + 1;
+    ExecuteDrawCall(0, vertCount, [mode, count, type, indices]() {
+        ::glDrawElements(mode, count, type, indices);
+    });
+}
+
+void ShimEnable(GLenum cap) {
+    CapRouting routing = CapRouting::kUnsupported;
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        routing = g_state.SetCapability(cap, true);
+    }
+    if (routing == CapRouting::kPassThrough) {
+        ::glEnable(cap);
+    }
+}
+
+void ShimEnableClientState(GLenum array) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.EnableClientState(array);
+}
+
+void ShimFinish() {
+    ::glFinish();
+}
+
+void ShimFrustumx(
+    GLfixed left, GLfixed right, GLfixed bottom, GLfixed top, GLfixed zNear, GLfixed zFar) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Frustumx(left, right, bottom, top, zNear, zFar);
+}
+
+void ShimGenTextures(GLsizei n, GLuint* textures) {
+    ::glGenTextures(n, textures);
+}
+
+GLenum ShimGetError() {
+    return ::glGetError();
+}
+
+void ShimGetFixedv(GLenum pname, GLfixed* params) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    if (!g_state.GetFixedv(pname, params)) {
+        OH_LOG_WARN(LOG_APP, "Unhandled glGetFixedv(pname=0x%{public}x)", pname);
+    }
+}
+
+void ShimGetIntegerv(GLenum pname, GLint* params) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        if (g_state.GetIntegerv(pname, params)) {
+            return;
+        }
+    }
+    ::glGetIntegerv(pname, params);
+}
+
+void ShimGetPointerv(GLenum pname, GLvoid** params) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    if (!g_state.GetPointerv(pname, params) && params != nullptr) {
+        *params = nullptr;
+    }
+}
+
+GLboolean ShimIsEnabled(GLenum cap) {
+    bool handledLocally = false;
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        enabled = g_state.IsEnabled(cap, &handledLocally);
+    }
+    if (handledLocally) {
+        return enabled ? GL_TRUE : GL_FALSE;
+    }
+    return ::glIsEnabled(cap);
+}
+
+void ShimLightxv(GLenum light, GLenum pname, const GLfixed* params) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Lightxv(light, pname, params);
+}
+
+void ShimLineWidthx(GLfixed width) {
+    float fwidth = 1.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        fwidth = g_state.LineWidthx(width);
+    }
+    ::glLineWidth(fwidth);
+}
+
+void ShimLoadIdentity() {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.LoadIdentity();
+}
+
+void ShimLoadMatrixf(const GLfloat* m) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.LoadMatrixf(m);
+}
+
+void ShimLoadMatrixx(const GLfixed* m) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.LoadMatrixx(m);
+}
+
+void ShimMatrixMode(GLenum mode) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.MatrixMode(mode);
+}
+
+void ShimMultMatrixx(const GLfixed* m) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.MultMatrixx(m);
+}
+
+void ShimNormalPointer(GLenum type, GLsizei stride, const GLvoid* pointer) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.NormalPointer(type, stride, pointer);
+}
+
+void ShimOrthox(
+    GLfixed left, GLfixed right, GLfixed bottom, GLfixed top, GLfixed zNear, GLfixed zFar) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Orthox(left, right, bottom, top, zNear, zFar);
+}
+
+void ShimPointSizex(GLfixed size) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.PointSizex(size);
+}
+
+void ShimPopMatrix() {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    if (!g_state.PopMatrix()) {
+        OH_LOG_WARN(LOG_APP, "glPopMatrix underflow ignored");
+    }
+}
+
+void ShimPushMatrix() {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    if (!g_state.PushMatrix()) {
+        OH_LOG_WARN(LOG_APP, "glPushMatrix overflow ignored (max=%{public}zu)", kMaxMatrixStackDepth);
+    }
+}
+
+void ShimRotatex(GLfixed angle, GLfixed x, GLfixed y, GLfixed z) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Rotatex(angle, x, y, z);
+}
+
+void ShimScalex(GLfixed x, GLfixed y, GLfixed z) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Scalex(x, y, z);
+}
+
+void ShimScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
+    int32_t clampedW = 0;
+    int32_t clampedH = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.Scissor(x, y, width, height, &clampedW, &clampedH);
+    }
+    ::glScissor(x, y, clampedW, clampedH);
+}
+
+void ShimShadeModel(GLenum mode) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.ShadeModel(mode);
+}
+
+void ShimStencilMask(GLuint mask) {
+    ::glStencilMask(mask);
+}
+
+void ShimTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.TexCoordPointer(size, type, stride, pointer);
+}
+
+void ShimTexEnvf(GLenum target, GLenum pname, GLfloat param) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.TexEnvf(target, pname, param);
+}
+
+void ShimTexEnvx(GLenum target, GLenum pname, GLfixed param) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.TexEnvx(target, pname, param);
+}
+
+void ShimTexEnvxv(GLenum target, GLenum pname, const GLfixed* params) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.TexEnvxv(target, pname, params);
+}
+
+void ShimTexImage2D(
+    GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+    GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.TexImage2DFormat(target, level, internalformat, format);
+    }
+    // GLES 2.0 requires internalformat == format (unlike desktop GL 1..4 or sized formats).
+    const GLint gl2InternalFormat = (internalformat != static_cast<GLint>(format))
+        ? static_cast<GLint>(format)
+        : internalformat;
+    ::glTexImage2D(target, level, gl2InternalFormat, width, height, border, format, type, pixels);
+}
+
+void ShimTexParameterf(GLenum target, GLenum pname, GLfloat param) {
+    ::glTexParameterf(target, pname, param);
+}
+
+void ShimTexParameteri(GLenum target, GLenum pname, GLint param) {
+    ::glTexParameteri(target, pname, param);
+}
+
+void ShimTexParameterx(GLenum target, GLenum pname, GLfixed param) {
+    ::glTexParameteri(target, pname, static_cast<GLint>(param));
+}
+
+void ShimTexSubImage2D(
+    GLenum target, GLint level, GLint xoffset, GLint yoffset,
+    GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
+    ::glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+}
+
+void ShimTranslatex(GLfixed x, GLfixed y, GLfixed z) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.Translatex(x, y, z);
+}
+
+void ShimVertexPointer(GLint size, GLenum type, GLsizei stride, const GLvoid* pointer) {
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state.VertexPointer(size, type, stride, pointer);
+}
+
+void ShimViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.Viewport(x, y, width, height);
+    }
+    ::glViewport(x, y, width, height);
+}
+
+template <typename T>
+uintptr_t FnAddr(T fn) {
+    return reinterpret_cast<uintptr_t>(fn);
+}
+
+struct GlesShimEntry {
+    const char* name;
+    uintptr_t address;
+};
+
+const std::array<GlesShimEntry, kExpectedGlesImportCount>& GetShimEntries() {
+    static const std::array<GlesShimEntry, kExpectedGlesImportCount> kEntries = {{
+        {"glActiveTexture", FnAddr(&ShimActiveTexture)},
+        {"glAlphaFunc", FnAddr(&ShimAlphaFunc)},
+        {"glBindTexture", FnAddr(&ShimBindTexture)},
+        {"glBlendFunc", FnAddr(&ShimBlendFunc)},
+        {"glClear", FnAddr(&ShimClear)},
+        {"glClearColor", FnAddr(&ShimClearColor)},
+        {"glClearColorx", FnAddr(&ShimClearColorx)},
+        {"glClientActiveTexture", FnAddr(&ShimClientActiveTexture)},
+        {"glColor4x", FnAddr(&ShimColor4x)},
+        {"glColorPointer", FnAddr(&ShimColorPointer)},
+        {"glCompressedTexImage2D", FnAddr(&ShimCompressedTexImage2D)},
+        {"glCopyTexImage2D", FnAddr(&ShimCopyTexImage2D)},
+        {"glCopyTexSubImage2D", FnAddr(&ShimCopyTexSubImage2D)},
+        {"glDeleteTextures", FnAddr(&ShimDeleteTextures)},
+        {"glDepthMask", FnAddr(&ShimDepthMask)},
+        {"glDisable", FnAddr(&ShimDisable)},
+        {"glDisableClientState", FnAddr(&ShimDisableClientState)},
+        {"glDrawArrays", FnAddr(&ShimDrawArrays)},
+        {"glDrawElements", FnAddr(&ShimDrawElements)},
+        {"glEnable", FnAddr(&ShimEnable)},
+        {"glEnableClientState", FnAddr(&ShimEnableClientState)},
+        {"glFinish", FnAddr(&ShimFinish)},
+        {"glFrustumx", FnAddr(&ShimFrustumx)},
+        {"glGenTextures", FnAddr(&ShimGenTextures)},
+        {"glGetError", FnAddr(&ShimGetError)},
+        {"glGetFixedv", FnAddr(&ShimGetFixedv)},
+        {"glGetIntegerv", FnAddr(&ShimGetIntegerv)},
+        {"glGetPointerv", FnAddr(&ShimGetPointerv)},
+        {"glIsEnabled", FnAddr(&ShimIsEnabled)},
+        {"glLightxv", FnAddr(&ShimLightxv)},
+        {"glLineWidthx", FnAddr(&ShimLineWidthx)},
+        {"glLoadIdentity", FnAddr(&ShimLoadIdentity)},
+        {"glLoadMatrixf", FnAddr(&ShimLoadMatrixf)},
+        {"glLoadMatrixx", FnAddr(&ShimLoadMatrixx)},
+        {"glMatrixMode", FnAddr(&ShimMatrixMode)},
+        {"glMultMatrixx", FnAddr(&ShimMultMatrixx)},
+        {"glNormalPointer", FnAddr(&ShimNormalPointer)},
+        {"glOrthox", FnAddr(&ShimOrthox)},
+        {"glPointSizex", FnAddr(&ShimPointSizex)},
+        {"glPopMatrix", FnAddr(&ShimPopMatrix)},
+        {"glPushMatrix", FnAddr(&ShimPushMatrix)},
+        {"glRotatex", FnAddr(&ShimRotatex)},
+        {"glScalex", FnAddr(&ShimScalex)},
+        {"glScissor", FnAddr(&ShimScissor)},
+        {"glShadeModel", FnAddr(&ShimShadeModel)},
+        {"glStencilMask", FnAddr(&ShimStencilMask)},
+        {"glTexCoordPointer", FnAddr(&ShimTexCoordPointer)},
+        {"glTexEnvf", FnAddr(&ShimTexEnvf)},
+        {"glTexEnvx", FnAddr(&ShimTexEnvx)},
+        {"glTexEnvxv", FnAddr(&ShimTexEnvxv)},
+        {"glTexImage2D", FnAddr(&ShimTexImage2D)},
+        {"glTexParameterf", FnAddr(&ShimTexParameterf)},
+        {"glTexParameteri", FnAddr(&ShimTexParameteri)},
+        {"glTexParameterx", FnAddr(&ShimTexParameterx)},
+        {"glTexSubImage2D", FnAddr(&ShimTexSubImage2D)},
+        {"glTranslatex", FnAddr(&ShimTranslatex)},
+        {"glVertexPointer", FnAddr(&ShimVertexPointer)},
+        {"glViewport", FnAddr(&ShimViewport)},
+    }};
+    return kEntries;
+}
+
+GLuint EnsureTestTexture() {
+    if (g_shader.testTexture != 0 && ::glIsTexture(g_shader.testTexture) == GL_TRUE) {
+        return g_shader.testTexture;
+    }
+    constexpr std::array<uint8_t, 16> kCheckerRgba = {
+        255, 255, 255, 255,   80, 180, 255, 255,
+         80, 180, 255, 255,  255, 255, 255, 255,
+    };
+    GLuint tex = 0;
+    ::glGenTextures(1, &tex);
+    ::glBindTexture(GL_TEXTURE_2D, tex);
+    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    ::glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    ::glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, kCheckerRgba.data());
+    g_shader.testTexture = tex;
+    return tex;
+}
+
+} // namespace
+
+void RegisterGlesShimSymbols(loader::SymbolRouter& router) {
+    const auto& entries = GetShimEntries();
+    for (const auto& entry : entries) {
+        router.RegisterGlesShim(entry.name, entry.address);
+    }
+}
+
+bool InitializeGlesShim() {
+    g_frameDirty.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state = GlesStateMachine{};
+    if (!EnsureShaderProgram()) {
+        OH_LOG_ERROR(LOG_APP, "InitializeGlesShim failed to compile/link shader program");
+        return false;
+    }
+    OH_LOG_INFO(LOG_APP, "GLES 1.1 -> 2.0 shim initialized (program=%{public}u)", g_shader.program);
+    return true;
+}
+
+void ResetGlesShimContext() {
+    // Only zero out handles; EGLContext may already be destroyed/unbound.
+    g_frameDirty.store(false, std::memory_order_release);
+    g_shader = ShaderCache{};
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_state = GlesStateMachine{};
+}
+
+void MarkFrameDirty() {
+    g_frameDirty.store(true, std::memory_order_release);
+}
+
+bool ConsumeFrameDirty() {
+    return g_frameDirty.exchange(false, std::memory_order_acq_rel);
+}
+
+void DrawShimTestPrimitive(int32_t viewportWidth, int32_t viewportHeight) {
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+        return;
+    }
+    const GLuint tex = EnsureTestTexture();
+
+    ShimViewport(0, 0, viewportWidth, viewportHeight);
+    ShimMatrixMode(gl_const::kProjection);
+    ShimPushMatrix();
+    ShimLoadIdentity();
+    ShimOrthox(
+        0,
+        core::FloatToFixed(static_cast<float>(viewportWidth)),
+        core::FloatToFixed(static_cast<float>(viewportHeight)),
+        0,
+        core::FloatToFixed(-1.0f),
+        core::FloatToFixed(1.0f));
+
+    ShimMatrixMode(gl_const::kModelview);
+    ShimPushMatrix();
+    ShimLoadIdentity();
+
+    const float quadSize = 96.0f;
+    const float margin = 24.0f;
+    const float x0 = static_cast<float>(viewportWidth) - quadSize - margin;
+    const float y0 = static_cast<float>(viewportHeight) - quadSize - margin;
+    const float x1 = x0 + quadSize;
+    const float y1 = y0 + quadSize;
+
+    const std::array<GLfixed, 8> verts = {
+        core::FloatToFixed(x0), core::FloatToFixed(y0),
+        core::FloatToFixed(x1), core::FloatToFixed(y0),
+        core::FloatToFixed(x0), core::FloatToFixed(y1),
+        core::FloatToFixed(x1), core::FloatToFixed(y1),
+    };
+    const std::array<GLfixed, 8> uvs = {
+        0, 0,
+        core::FloatToFixed(1.0f), 0,
+        0, core::FloatToFixed(1.0f),
+        core::FloatToFixed(1.0f), core::FloatToFixed(1.0f),
+    };
+    const std::array<uint8_t, 16> colors = {
+        255, 255, 255, 230,
+        255, 220, 120, 230,
+        120, 230, 255, 230,
+        255, 255, 255, 230,
+    };
+
+    ShimEnable(gl_const::kBlend);
+    ShimBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    ShimEnable(gl_const::kTexture2D);
+    ShimBindTexture(GL_TEXTURE_2D, tex);
+    ShimTexEnvx(gl_const::kTextureEnv, gl_const::kTextureEnvMode, static_cast<GLfixed>(gl_const::kModulate));
+
+    ShimEnableClientState(gl_const::kVertexArray);
+    ShimEnableClientState(gl_const::kColorArray);
+    ShimClientActiveTexture(gl_const::kTexture0);
+    ShimEnableClientState(gl_const::kTextureCoordArray);
+
+    ShimVertexPointer(2, gl_const::kFixed, 0, verts.data());
+    ShimColorPointer(4, gl_const::kUnsignedByte, 0, colors.data());
+    ShimTexCoordPointer(2, gl_const::kFixed, 0, uvs.data());
+
+    ShimDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    ShimDisableClientState(gl_const::kTextureCoordArray);
+    ShimDisableClientState(gl_const::kColorArray);
+    ShimDisableClientState(gl_const::kVertexArray);
+    ShimDisable(gl_const::kTexture2D);
+    ShimDisable(gl_const::kBlend);
+
+    ShimMatrixMode(gl_const::kModelview);
+    ShimPopMatrix();
+    ShimMatrixMode(gl_const::kProjection);
+    ShimPopMatrix();
+}
+
+} // namespace inotia4::bridge::gles_shim

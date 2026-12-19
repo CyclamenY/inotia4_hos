@@ -1,0 +1,181 @@
+#ifndef INOTIA4_BRIDGE_GLES_SHIM_GLES_STATE_MACHINE_H_
+#define INOTIA4_BRIDGE_GLES_SHIM_GLES_STATE_MACHINE_H_
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <vector>
+
+#include "bridge/gles_shim/gles_enums.h"
+#include "core/fixed_point.h"
+
+namespace inotia4::bridge::gles_shim {
+
+constexpr size_t kMaxMatrixStackDepth = 32;
+constexpr size_t kMaxTextureUnits = 2;
+
+enum class CapRouting {
+    kShimOnly,
+    kPassThrough,
+    kUnsupported,
+};
+
+// Classifies a glEnable/glDisable capability enum so GLES 1.1 fixed-function
+// caps (GL_TEXTURE_2D, GL_ALPHA_TEST, GL_LIGHTING, ...) are never forwarded
+// to GLES 2.0, where they would raise GL_INVALID_ENUM.
+CapRouting ClassifyCapability(uint32_t cap);
+
+struct VertexArrayDesc {
+    bool enabled = false;
+    int32_t size = 4;
+    uint32_t type = gl_const::kFloat;
+    int32_t stride = 0;
+    const void* pointer = nullptr;
+};
+
+struct DrawStateSnapshot {
+    core::Mat4 mvp = core::Mat4::Identity();
+    core::Mat4 texMatrix = core::Mat4::Identity();
+    core::Mat4 texMatrix1 = core::Mat4::Identity();
+    bool useTexture = false;
+    bool textureIsAlpha = false;
+    uint32_t boundTexture = 0;
+    uint32_t texEnvMode = gl_const::kModulate;
+    bool useTexture1 = false;
+    bool texture1IsAlpha = false;
+    uint32_t boundTexture1 = 0;
+    uint32_t texEnvMode1 = gl_const::kModulate;
+    bool useColorArray = false;
+    std::array<float, 4> currentColor{1.0f, 1.0f, 1.0f, 1.0f};
+    bool alphaTestEnabled = false;
+    uint32_t alphaFunc = gl_const::kAlways;
+    float alphaRef = 0.0f;
+    float pointSize = 1.0f;
+    VertexArrayDesc vertexArray{};
+    VertexArrayDesc colorArray{};
+    VertexArrayDesc texCoordArray{};
+    VertexArrayDesc texCoordArray1{};
+};
+
+// Converts `count` vertex attributes of `size` GLfixed (16.16) components
+// (respecting byte `stride`, or tightly packed when `stride == 0`) to floats.
+void ConvertFixedAttributesToFloat(
+    const void* src,
+    int32_t size,
+    int32_t stride,
+    size_t count,
+    std::vector<float>* out);
+
+// Returns the maximum index referenced by an element index array, or 0 if invalid.
+size_t MaxElementIndex(const void* indices, uint32_t indexType, int32_t count);
+
+// Pure C++ CPU-side state machine emulating OpenGL ES 1.1 fixed-function state.
+// Has zero HarmonyOS NDK or OpenGL header dependencies so it runs in host gtest.
+class GlesStateMachine {
+public:
+    GlesStateMachine();
+
+    // Matrix stack & transforms (GLES 1.1 fixed-point + float)
+    void MatrixMode(uint32_t mode);
+    void LoadIdentity();
+    void LoadMatrixf(const float* m);
+    void LoadMatrixx(const int32_t* m);
+    void MultMatrixx(const int32_t* m);
+    bool PushMatrix();
+    bool PopMatrix();
+    void Orthox(int32_t left, int32_t right, int32_t bottom, int32_t top, int32_t zNear, int32_t zFar);
+    void Frustumx(int32_t left, int32_t right, int32_t bottom, int32_t top, int32_t zNear, int32_t zFar);
+    void Translatex(int32_t x, int32_t y, int32_t z);
+    void Rotatex(int32_t angle, int32_t x, int32_t y, int32_t z);
+    void Scalex(int32_t x, int32_t y, int32_t z);
+
+    core::Mat4 ComputeMvp() const;
+    const core::Mat4& TextureMatrix() const;
+
+    // Capability filtering & state queries
+    CapRouting SetCapability(uint32_t cap, bool enabled);
+    bool IsEnabled(uint32_t cap, bool* outHandledLocally) const;
+    bool GetIntegerv(uint32_t pname, int32_t* params) const;
+    bool GetFixedv(uint32_t pname, int32_t* params) const;
+
+    // Client state & vertex attribute pointers
+    void EnableClientState(uint32_t array);
+    void DisableClientState(uint32_t array);
+    void ClientActiveTexture(uint32_t texture);
+    void VertexPointer(int32_t size, uint32_t type, int32_t stride, const void* pointer);
+    void ColorPointer(int32_t size, uint32_t type, int32_t stride, const void* pointer);
+    void TexCoordPointer(int32_t size, uint32_t type, int32_t stride, const void* pointer);
+    void NormalPointer(uint32_t type, int32_t stride, const void* pointer);
+    bool GetPointerv(uint32_t pname, void** params) const;
+
+    // Texture units, viewport, color, texture env, alpha test & fixed-function misc
+    void ActiveTexture(uint32_t texture);
+    void BindTexture(uint32_t target, uint32_t texture);
+    void TexImage2DFormat(uint32_t target, int32_t level, int32_t internalFormat, uint32_t format);
+    void DeleteTextures(size_t count, const uint32_t* textures);
+    void Viewport(int32_t x, int32_t y, int32_t width, int32_t height);
+    void Scissor(
+        int32_t x,
+        int32_t y,
+        int32_t width,
+        int32_t height,
+        int32_t* outClampedWidth = nullptr,
+        int32_t* outClampedHeight = nullptr);
+    void BlendFunc(uint32_t sfactor, uint32_t dfactor);
+    void Color4x(int32_t r, int32_t g, int32_t b, int32_t a);
+    void TexEnvf(uint32_t target, uint32_t pname, float param);
+    void TexEnvx(uint32_t target, uint32_t pname, int32_t param);
+    void TexEnvxv(uint32_t target, uint32_t pname, const int32_t* params);
+    void AlphaFunc(uint32_t func, float ref);
+    void PointSizex(int32_t size);
+    float LineWidthx(int32_t width);
+    void ShadeModel(uint32_t mode);
+    void Lightxv(uint32_t light, uint32_t pname, const int32_t* params);
+
+    DrawStateSnapshot BuildDrawState() const;
+
+private:
+    core::MatrixStack& ActiveStack();
+    const core::MatrixStack& ActiveStack() const;
+    VertexArrayDesc* FindClientArrayMutable(uint32_t capOrPointerPname);
+    const VertexArrayDesc* FindClientArray(uint32_t capOrPointerPname) const;
+    bool IsShimCapEnabled(uint32_t cap) const;
+
+    uint32_t matrixMode_ = gl_const::kModelview;
+    core::MatrixStack modelviewStack_;
+    core::MatrixStack projectionStack_;
+    std::array<core::MatrixStack, kMaxTextureUnits> textureStacks_;
+
+    std::unordered_map<uint32_t, bool> shimCaps_;
+
+    uint32_t activeTextureUnit_ = 0;
+    uint32_t clientActiveTextureUnit_ = 0;
+    std::array<bool, kMaxTextureUnits> texture2DEnabled_{};
+    std::array<uint32_t, kMaxTextureUnits> boundTextures_{};
+    std::unordered_map<uint32_t, uint32_t> textureFormats_;
+    std::array<int32_t, 4> viewport_{};
+    std::array<int32_t, 4> scissorBox_{};
+    bool scissorInitialized_ = false;
+    uint32_t blendSrc_ = gl_const::kOne;
+    uint32_t blendDst_ = gl_const::kZero;
+
+    VertexArrayDesc vertexArray_{};
+    VertexArrayDesc colorArray_{};
+    VertexArrayDesc normalArray_{};
+    std::array<VertexArrayDesc, kMaxTextureUnits> texCoordArrays_{};
+
+    std::array<float, 4> currentColor_{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<uint32_t, kMaxTextureUnits> texEnvMode_{gl_const::kModulate, gl_const::kModulate};
+    std::array<std::array<float, 4>, kMaxTextureUnits> texEnvColor_{};
+
+    uint32_t alphaFunc_ = gl_const::kAlways;
+    float alphaRef_ = 0.0f;
+    float pointSize_ = 1.0f;
+    float lineWidth_ = 1.0f;
+    uint32_t shadeModel_ = gl_const::kSmooth;
+};
+
+} // namespace inotia4::bridge::gles_shim
+
+#endif // INOTIA4_BRIDGE_GLES_SHIM_GLES_STATE_MACHINE_H_

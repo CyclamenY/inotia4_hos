@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Inotia 4 HarmonyOS 6 shell module"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "Inotia 4 main game shell ability"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Inotia 4"
+    }
+  ]
+}
