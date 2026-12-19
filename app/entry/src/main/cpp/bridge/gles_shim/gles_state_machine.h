@@ -73,9 +73,11 @@ struct DrawStateSnapshot {
     VertexArrayDesc texCoordArray1{};
 };
 
-// Computes per-axis magnification ratio (screen pixels per texel) from viewport,
-// MVP, texture matrix, and actual texture size (matrix-only fallback).
-// Returns {1, 1} when inputs are invalid or degenerate.
+// Estimates per-axis magnification ratio (screen pixels per object unit, adjusted
+// by texMatrix axis scale) when draw geometry is unavailable or degenerate.
+// Assumes 1 object unit ~= 1 texel (as in pixel-space glOrthox 2D rendering);
+// texWidth/texHeight act as > 0 validity guards since MVP alone cannot determine
+// the UV span of an arbitrary quad. Returns {1, 1} on invalid/degenerate inputs.
 TextureScale ComputeTextureScaleFromMatrix(
     const std::array<int32_t, 4>& viewport,
     const core::Mat4& mvp,

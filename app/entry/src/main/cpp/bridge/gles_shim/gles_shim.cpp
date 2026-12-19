@@ -57,6 +57,8 @@ void main() {
 
 constexpr char kFragmentShaderSrc[] = R"(
 #version 100
+// OpenGL ES 2.0 fragment shaders default to mediump (often FP16), which loses
+// sub-texel precision on 1024x1024+ atlases; request highp when supported.
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
@@ -89,6 +91,9 @@ vec2 computeSharpBilinearUv(vec2 uv, vec2 texSize, vec2 scale) {
     if (scale.x <= 1.0 && scale.y <= 1.0) {
         return uv;
     }
+    // Sharp-Bilinear: snap interior texel coordinates to the texel center (k + 0.5)
+    // and reserve a 1-screen-pixel (1/scale texel) linear blend band at each border.
+    // Axes with scale <= 1.0 clamp to 1.0 (regionRange = 0), reducing to raw GL_LINEAR.
     vec2 effScale = max(scale, vec2(1.0));
     vec2 texel = uv * texSize;
     vec2 texelFloored = floor(texel);

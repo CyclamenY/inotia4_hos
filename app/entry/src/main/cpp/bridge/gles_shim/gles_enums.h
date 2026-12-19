@@ -111,6 +111,7 @@ constexpr uint32_t kByte = 0x1400;
 constexpr uint32_t kUnsignedByte = 0x1401;
 constexpr uint32_t kShort = 0x1402;
 constexpr uint32_t kUnsignedShort = 0x1403;
+constexpr uint32_t kUnsignedInt = 0x1405;
 constexpr uint32_t kFloat = 0x1406;
 constexpr uint32_t kFixed = 0x140C;
 

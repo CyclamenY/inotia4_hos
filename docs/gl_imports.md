@@ -39,10 +39,10 @@
 | `glIsEnabled` | **拦截 + 透传** | 返回 shim 维护的固定管线开关状态 |
 | `glScissor` | 透传 | 若外层做了等比缩放/黑边，需考虑坐标映射到实际视口 |
 | `glStencilMask` | 透传 | 直接调用 GLES 2.0 |
-| `glTexImage2D` | 透传 | 注意 `GL_ALPHA` / `GL_LUMINANCE_ALPHA` 等格式在 GLES 2.0 仍支持 |
+| `glTexImage2D` | **拦截 + 透传** | 记录 level-0 纹理尺寸/格式并重置 `subImageUpdateCount`；注意 `GL_ALPHA` / `GL_LUMINANCE_ALPHA` 等格式在 GLES 2.0 仍支持 |
 | `glTexParameterf` | 透传 | 直接调用 GLES 2.0 |
 | `glTexParameteri` | 透传 | 直接调用 GLES 2.0 |
-| `glTexSubImage2D` | 透传 | 直接调用 GLES 2.0 |
+| `glTexSubImage2D` | **状态同步 + 透传** | 递增已建表 level-0 纹理的动态更新计数 `subImageUpdateCount` 后调用 GLES 2.0 |
 | `glViewport` | **拦截 + 透传** | 记录逻辑视口，配合 `XComponent` 横屏等比缩放与安全区偏移 |
 
 ## 3. 需由 GLES 1.1 → 2.0 Shim 实现的 32 个函数

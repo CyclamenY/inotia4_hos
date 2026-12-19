@@ -688,4 +688,96 @@ TEST(GlesStateMachineTest, ComputesDrawScaleFromGeometryForStretchShrinkFlipRota
     EXPECT_NEAR(s1.y, 4.0f, 1e-3f);
 }
 
+TEST(GlesStateMachineTest, HandlesVertexStartStrideFanIndexTypesAndClipWFailure) {
+    GlesStateMachine state;
+    state.Viewport(0, 0, 1000, 500);
+    state.MatrixMode(gl_const::kProjection);
+    state.LoadIdentity();
+    state.Orthox(0, FloatToFixed(500.0f), FloatToFixed(250.0f), 0, FloatToFixed(-1.0f), FloatToFixed(1.0f));
+
+    state.ActiveTexture(gl_const::kTexture0);
+    state.SetCapability(gl_const::kTexture2D, true);
+    state.BindTexture(gl_const::kTexture2D, 3);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 200, 100, gl_const::kRgba);
+    state.EnableClientState(gl_const::kVertexArray);
+    state.ClientActiveTexture(gl_const::kTexture0);
+    state.EnableClientState(gl_const::kTextureCoordArray);
+
+    // Interleaved [x, y, tag, u, v] -> stride = 20 bytes.
+    // First 3 vertices form a triangle with clip.w == 0 (invalid under custom MVP);
+    // vertices 3..5 form a valid quad corner mapping 20x25 texels to 100x50 logic (=200x100 px).
+    struct Interleaved {
+        float x;
+        float y;
+        uint32_t tag;
+        float u;
+        float v;
+    };
+    const std::array<Interleaved, 6> verts = {{
+        {0.0f, 0.0f, 0u, 0.0f, 0.0f},
+        {50.0f, 0.0f, 0u, 0.5f, 0.0f},
+        {0.0f, 50.0f, 0u, 0.0f, 0.5f},
+        {0.0f, 0.0f, 1u, 0.0f, 0.0f},
+        {100.0f, 0.0f, 1u, 0.1f, 0.0f},
+        {0.0f, 50.0f, 1u, 0.0f, 0.25f},
+    }};
+    state.VertexPointer(2, gl_const::kFloat, static_cast<int32_t>(sizeof(Interleaved)), &verts[0].x);
+    state.TexCoordPointer(2, gl_const::kFloat, static_cast<int32_t>(sizeof(Interleaved)), &verts[0].u);
+    DrawStateSnapshot snap = state.BuildDrawState();
+
+    // 1. vertexStart > 0 with non-zero stride.
+    TextureScale s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangles, 3, 3);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    // 2. GL_TRIANGLE_FAN.
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangleFan, 3, 3);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    // 3. GL_UNSIGNED_BYTE and GL_UNSIGNED_INT indices.
+    const std::array<uint8_t, 3> idxU8 = {3, 4, 5};
+    s = ComputeDrawTextureScale(
+        snap, 0, gl_const::kTriangles, 0, 6, idxU8.data(), gl_const::kUnsignedByte, 3);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    const std::array<uint32_t, 3> idxU32 = {3, 4, 5};
+    s = ComputeDrawTextureScale(
+        snap, 0, gl_const::kTriangles, 0, 6, idxU32.data(), gl_const::kUnsignedInt, 3);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    // 4. Unknown indexType falls back cleanly to matrix estimate (2.0, 2.0).
+    s = ComputeDrawTextureScale(
+        snap, 0, gl_const::kTriangles, 0, 6, idxU32.data(), 0xFFFFu, 3);
+    EXPECT_NEAR(s.x, 2.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 2.0f, 1e-3f);
+
+    // 5. Invalid clip.w == 0 on first triangle continues to second valid triangle.
+    const float badPos4[12] = {
+        0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+        0.0f, 0.0f, 0.0f, 1.0f,
+    };
+    const float goodPos4[12] = {
+        0.0f, 0.0f, 0.0f, 1.0f,
+        100.0f, 0.0f, 0.0f, 1.0f,
+        0.0f, 50.0f, 0.0f, 1.0f,
+    };
+    std::array<float, 24> pos4{};
+    std::copy(std::begin(badPos4), std::end(badPos4), pos4.begin());
+    std::copy(std::begin(goodPos4), std::end(goodPos4), pos4.begin() + 12);
+    const std::array<float, 12> uv6 = {
+        0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 0.1f, 0.0f, 0.0f, 0.25f,
+    };
+    state.VertexPointer(4, gl_const::kFloat, 0, pos4.data());
+    state.TexCoordPointer(2, gl_const::kFloat, 0, uv6.data());
+    snap = state.BuildDrawState();
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangles, 0, 6);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+}
+
 } // namespace

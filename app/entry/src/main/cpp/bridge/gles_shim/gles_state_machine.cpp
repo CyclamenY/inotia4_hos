@@ -114,6 +114,12 @@ std::array<float, 4> TransformVec4(const core::Mat4& mat, const std::array<float
     return out;
 }
 
+bool IsValidIndexType(uint32_t indexType) {
+    return indexType == gl_const::kUnsignedByte ||
+           indexType == gl_const::kUnsignedShort ||
+           indexType == gl_const::kUnsignedInt;
+}
+
 size_t ReadElementIndex(const void* indices, uint32_t indexType, size_t pos) {
     if (indexType == gl_const::kUnsignedByte) {
         return static_cast<const uint8_t*>(indices)[pos];
@@ -153,15 +159,10 @@ bool MapVertexToScreenAndTexel(
     const float sx = 0.5f * static_cast<float>(viewport[2]) * clip[0] * invW;
     const float sy = 0.5f * static_cast<float>(viewport[3]) * clip[1] * invW;
 
+    // Match kVertexShaderSrc exactly: vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy
     const auto tUv = TransformVec4(texMatrix, uv);
-    float u = tUv[0];
-    float v = tUv[1];
-    if (std::fabs(tUv[3]) > kEpsilon && tUv[3] != 1.0f) {
-        u /= tUv[3];
-        v /= tUv[3];
-    }
-    const float tx = u * static_cast<float>(texWidth);
-    const float ty = v * static_cast<float>(texHeight);
+    const float tx = tUv[0] * static_cast<float>(texWidth);
+    const float ty = tUv[1] * static_cast<float>(texHeight);
     if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(tx) || !std::isfinite(ty)) {
         return false;
     }
@@ -222,7 +223,11 @@ TextureScale ComputeDrawTextureScale(
         return TextureScale{};
     }
 
-    const bool useIndices = (indices != nullptr && indexCount > 0);
+    const bool useIndices = (indices != nullptr && indexCount > 0 && IsValidIndexType(indexType));
+    if (indices != nullptr && indexCount > 0 && !useIndices) {
+        return ComputeTextureScaleFromMatrix(
+            snap.viewport, snap.mvp, texMatrix, meta.width, meta.height);
+    }
     const size_t primVertCount = useIndices ? static_cast<size_t>(indexCount) : vertexCount;
     size_t triCount = 0;
     if (primVertCount >= 3) {
@@ -277,7 +282,7 @@ TextureScale ComputeDrawTextureScale(
             !MapVertexToScreenAndTexel(
                 snap.mvp, texMatrix, snap.viewport, meta.width, meta.height,
                 snap.vertexArray, uvArr, v2, &s2, &t2)) {
-            break;
+            continue;
         }
 
         const float ds1x = s1[0] - s0[0];
