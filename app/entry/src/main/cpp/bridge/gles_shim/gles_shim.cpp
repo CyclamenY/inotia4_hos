@@ -57,21 +57,58 @@ void main() {
 
 constexpr char kFragmentShaderSrc[] = R"(
 #version 100
+#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
 precision mediump float;
+#endif
 uniform int uUseTexture;
 uniform int uTexIsAlpha;
 uniform sampler2D uTexture;
 uniform int uTexEnvMode;
+uniform int uSharpBilinearEnabled;
+uniform vec2 uTexSize;
+uniform vec2 uTexScale;
 uniform int uUseTexture1;
 uniform int uTex1IsAlpha;
 uniform sampler2D uTexture1;
 uniform int uTexEnvMode1;
+uniform vec2 uTex1Size;
+uniform vec2 uTex1Scale;
 uniform int uAlphaTestEnabled;
 uniform int uAlphaFunc;
 uniform float uAlphaRef;
 varying vec4 vColor;
 varying vec2 vTexCoord;
 varying vec2 vTexCoord1;
+
+vec2 computeSharpBilinearUv(vec2 uv, vec2 texSize, vec2 scale) {
+    if (texSize.x <= 0.0 || texSize.y <= 0.0) {
+        return uv;
+    }
+    if (scale.x <= 1.0 && scale.y <= 1.0) {
+        return uv;
+    }
+    vec2 effScale = max(scale, vec2(1.0));
+    vec2 texel = uv * texSize;
+    vec2 texelFloored = floor(texel);
+    vec2 s = fract(texel);
+    vec2 regionRange = 0.5 - 0.5 / effScale;
+    vec2 centerDist = s - 0.5;
+    vec2 f = clamp(
+        (centerDist - clamp(centerDist, -regionRange, regionRange)) * effScale + 0.5,
+        0.0,
+        1.0);
+    return (texelFloored + f) / texSize;
+}
+
+vec2 resolveSampleUv(vec2 uv, int isAlpha, vec2 texSize, vec2 scale) {
+    // Keep GL_ALPHA (OH_Drawing vector font) textures on raw GL_LINEAR sampling.
+    if (uSharpBilinearEnabled == 0 || isAlpha != 0) {
+        return uv;
+    }
+    return computeSharpBilinearUv(uv, texSize, scale);
+}
 
 vec4 applyTexEnv(vec4 prev, vec4 tex, int isAlpha, int mode) {
     if (isAlpha != 0) {
@@ -93,10 +130,12 @@ vec4 applyTexEnv(vec4 prev, vec4 tex, int isAlpha, int mode) {
 void main() {
     vec4 color = vColor;
     if (uUseTexture != 0) {
-        color = applyTexEnv(color, texture2D(uTexture, vTexCoord), uTexIsAlpha, uTexEnvMode);
+        vec2 uv0 = resolveSampleUv(vTexCoord, uTexIsAlpha, uTexSize, uTexScale);
+        color = applyTexEnv(color, texture2D(uTexture, uv0), uTexIsAlpha, uTexEnvMode);
     }
     if (uUseTexture1 != 0) {
-        color = applyTexEnv(color, texture2D(uTexture1, vTexCoord1), uTex1IsAlpha, uTexEnvMode1);
+        vec2 uv1 = resolveSampleUv(vTexCoord1, uTex1IsAlpha, uTex1Size, uTex1Scale);
+        color = applyTexEnv(color, texture2D(uTexture1, uv1), uTex1IsAlpha, uTexEnvMode1);
     }
     if (uAlphaTestEnabled != 0) {
         bool pass = true;
@@ -131,10 +170,15 @@ struct ShaderCache {
     GLint uTexIsAlpha = -1;
     GLint uTexture = -1;
     GLint uTexEnvMode = -1;
+    GLint uSharpBilinearEnabled = -1;
+    GLint uTexSize = -1;
+    GLint uTexScale = -1;
     GLint uUseTexture1 = -1;
     GLint uTex1IsAlpha = -1;
     GLint uTexture1 = -1;
     GLint uTexEnvMode1 = -1;
+    GLint uTex1Size = -1;
+    GLint uTex1Scale = -1;
     GLint uAlphaTestEnabled = -1;
     GLint uAlphaFunc = -1;
     GLint uAlphaRef = -1;
@@ -145,6 +189,7 @@ std::mutex g_shimMutex;
 GlesStateMachine g_state;
 ShaderCache g_shader;
 std::atomic<bool> g_frameDirty{false};
+std::atomic<bool> g_sharpBilinearEnabled{true};
 
 GLuint CompileShader(GLenum type, const char* source) {
     const GLuint shader = ::glCreateShader(type);
@@ -221,10 +266,15 @@ bool EnsureShaderProgram() {
     g_shader.uTexIsAlpha = ::glGetUniformLocation(prog, "uTexIsAlpha");
     g_shader.uTexture = ::glGetUniformLocation(prog, "uTexture");
     g_shader.uTexEnvMode = ::glGetUniformLocation(prog, "uTexEnvMode");
+    g_shader.uSharpBilinearEnabled = ::glGetUniformLocation(prog, "uSharpBilinearEnabled");
+    g_shader.uTexSize = ::glGetUniformLocation(prog, "uTexSize");
+    g_shader.uTexScale = ::glGetUniformLocation(prog, "uTexScale");
     g_shader.uUseTexture1 = ::glGetUniformLocation(prog, "uUseTexture1");
     g_shader.uTex1IsAlpha = ::glGetUniformLocation(prog, "uTex1IsAlpha");
     g_shader.uTexture1 = ::glGetUniformLocation(prog, "uTexture1");
     g_shader.uTexEnvMode1 = ::glGetUniformLocation(prog, "uTexEnvMode1");
+    g_shader.uTex1Size = ::glGetUniformLocation(prog, "uTex1Size");
+    g_shader.uTex1Scale = ::glGetUniformLocation(prog, "uTex1Scale");
     g_shader.uAlphaTestEnabled = ::glGetUniformLocation(prog, "uAlphaTestEnabled");
     g_shader.uAlphaFunc = ::glGetUniformLocation(prog, "uAlphaFunc");
     g_shader.uAlphaRef = ::glGetUniformLocation(prog, "uAlphaRef");
@@ -322,7 +372,11 @@ struct ScopedAttribBindings {
     }
 };
 
-void ApplyDrawUniforms(const DrawStateSnapshot& snap) {
+void ApplyDrawUniforms(
+    const DrawStateSnapshot& snap,
+    bool sharpBilinearEnabled,
+    TextureScale scale0,
+    TextureScale scale1) {
     ::glUseProgram(g_shader.program);
     if (g_shader.uMVP >= 0) {
         ::glUniformMatrix4fv(g_shader.uMVP, 1, GL_FALSE, snap.mvp.m.data());
@@ -342,6 +396,9 @@ void ApplyDrawUniforms(const DrawStateSnapshot& snap) {
     if (g_shader.uCurrentColor >= 0) {
         ::glUniform4fv(g_shader.uCurrentColor, 1, snap.currentColor.data());
     }
+    if (g_shader.uSharpBilinearEnabled >= 0) {
+        ::glUniform1i(g_shader.uSharpBilinearEnabled, sharpBilinearEnabled ? 1 : 0);
+    }
     if (g_shader.uUseTexture >= 0) {
         ::glUniform1i(g_shader.uUseTexture, snap.useTexture ? 1 : 0);
     }
@@ -354,6 +411,15 @@ void ApplyDrawUniforms(const DrawStateSnapshot& snap) {
     if (g_shader.uTexEnvMode >= 0) {
         ::glUniform1i(g_shader.uTexEnvMode, EncodeTexEnvMode(snap.texEnvMode));
     }
+    if (g_shader.uTexSize >= 0) {
+        ::glUniform2f(
+            g_shader.uTexSize,
+            static_cast<float>(snap.textureMeta.width),
+            static_cast<float>(snap.textureMeta.height));
+    }
+    if (g_shader.uTexScale >= 0) {
+        ::glUniform2f(g_shader.uTexScale, scale0.x, scale0.y);
+    }
     if (g_shader.uUseTexture1 >= 0) {
         ::glUniform1i(g_shader.uUseTexture1, snap.useTexture1 ? 1 : 0);
     }
@@ -365,6 +431,15 @@ void ApplyDrawUniforms(const DrawStateSnapshot& snap) {
     }
     if (g_shader.uTexEnvMode1 >= 0) {
         ::glUniform1i(g_shader.uTexEnvMode1, EncodeTexEnvMode(snap.texEnvMode1));
+    }
+    if (g_shader.uTex1Size >= 0) {
+        ::glUniform2f(
+            g_shader.uTex1Size,
+            static_cast<float>(snap.texture1Meta.width),
+            static_cast<float>(snap.texture1Meta.height));
+    }
+    if (g_shader.uTex1Scale >= 0) {
+        ::glUniform2f(g_shader.uTex1Scale, scale1.x, scale1.y);
     }
     if (g_shader.uAlphaTestEnabled >= 0) {
         ::glUniform1i(g_shader.uAlphaTestEnabled, snap.alphaTestEnabled ? 1 : 0);
@@ -487,7 +562,14 @@ void ShimDisableClientState(GLenum array) {
 }
 
 template <typename DrawFn>
-void ExecuteDrawCall(size_t vertexStart, size_t vertexCount, DrawFn&& drawFn) {
+void ExecuteDrawCall(
+    uint32_t drawMode,
+    size_t vertexStart,
+    size_t vertexCount,
+    const void* indices,
+    uint32_t indexType,
+    int32_t indexCount,
+    DrawFn&& drawFn) {
     if (vertexCount == 0) {
         return;
     }
@@ -503,7 +585,23 @@ void ExecuteDrawCall(size_t vertexStart, size_t vertexCount, DrawFn&& drawFn) {
         return;
     }
 
-    ApplyDrawUniforms(snap);
+    const bool sharpEnabled = g_sharpBilinearEnabled.load(std::memory_order_relaxed);
+    TextureScale scale0{};
+    TextureScale scale1{};
+    if (sharpEnabled) {
+        if (snap.useTexture && !snap.textureIsAlpha &&
+            snap.textureMeta.width > 0 && snap.textureMeta.height > 0) {
+            scale0 = ClampSharpBilinearScale(ComputeDrawTextureScale(
+                snap, 0, drawMode, vertexStart, vertexCount, indices, indexType, indexCount));
+        }
+        if (snap.useTexture1 && !snap.texture1IsAlpha &&
+            snap.texture1Meta.width > 0 && snap.texture1Meta.height > 0) {
+            scale1 = ClampSharpBilinearScale(ComputeDrawTextureScale(
+                snap, 1, drawMode, vertexStart, vertexCount, indices, indexType, indexCount));
+        }
+    }
+
+    ApplyDrawUniforms(snap, sharpEnabled, scale0, scale1);
 
     std::vector<float> posScratch;
     std::vector<float> colScratch;
@@ -535,9 +633,16 @@ void ShimDrawArrays(GLenum mode, GLint first, GLsizei count) {
     if (count <= 0 || first < 0) {
         return;
     }
-    ExecuteDrawCall(static_cast<size_t>(first), static_cast<size_t>(count), [mode, count]() {
-        ::glDrawArrays(mode, 0, count);
-    });
+    ExecuteDrawCall(
+        mode,
+        static_cast<size_t>(first),
+        static_cast<size_t>(count),
+        nullptr,
+        0,
+        0,
+        [mode, count]() {
+            ::glDrawArrays(mode, 0, count);
+        });
 }
 
 void ShimDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indices) {
@@ -545,7 +650,7 @@ void ShimDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* ind
         return;
     }
     const size_t vertCount = MaxElementIndex(indices, type, count) + 1;
-    ExecuteDrawCall(0, vertCount, [mode, count, type, indices]() {
+    ExecuteDrawCall(mode, 0, vertCount, indices, type, count, [mode, count, type, indices]() {
         ::glDrawElements(mode, count, type, indices);
     });
 }
@@ -744,7 +849,7 @@ void ShimTexImage2D(
     GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
     {
         std::lock_guard<std::mutex> lock(g_shimMutex);
-        g_state.TexImage2DFormat(target, level, internalformat, format);
+        g_state.TexImage2D(target, level, internalformat, width, height, format);
     }
     // GLES 2.0 requires internalformat == format (unlike desktop GL 1..4 or sized formats).
     const GLint gl2InternalFormat = (internalformat != static_cast<GLint>(format))
@@ -768,6 +873,10 @@ void ShimTexParameterx(GLenum target, GLenum pname, GLfixed param) {
 void ShimTexSubImage2D(
     GLenum target, GLint level, GLint xoffset, GLint yoffset,
     GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
+    {
+        std::lock_guard<std::mutex> lock(g_shimMutex);
+        g_state.TexSubImage2D(target, level);
+    }
     ::glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
 }
 
@@ -918,6 +1027,14 @@ void MarkFrameDirty() {
 
 bool ConsumeFrameDirty() {
     return g_frameDirty.exchange(false, std::memory_order_acq_rel);
+}
+
+void SetSharpBilinearEnabled(bool enabled) {
+    g_sharpBilinearEnabled.store(enabled, std::memory_order_release);
+}
+
+bool IsSharpBilinearEnabled() {
+    return g_sharpBilinearEnabled.load(std::memory_order_acquire);
 }
 
 void DrawShimTestPrimitive(int32_t viewportWidth, int32_t viewportHeight) {

@@ -1,10 +1,15 @@
 #include "bridge/gles_shim/gles_state_machine.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace inotia4::bridge::gles_shim {
 namespace {
+
+constexpr float kEpsilon = 1e-6f;
+constexpr size_t kMaxJacobianTriangles = 8;
 
 bool IsClientArrayCap(uint32_t cap) {
     return cap == gl_const::kVertexArray ||
@@ -13,7 +18,298 @@ bool IsClientArrayCap(uint32_t cap) {
            cap == gl_const::kTextureCoordArray;
 }
 
+size_t ComponentByteSize(uint32_t type) {
+    switch (type) {
+        case gl_const::kByte:
+        case gl_const::kUnsignedByte:
+            return 1;
+        case gl_const::kShort:
+        case gl_const::kUnsignedShort:
+            return 2;
+        case gl_const::kFloat:
+        case gl_const::kFixed:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+bool ReadComponentAsFloat(const uint8_t* ptr, uint32_t type, float* out) {
+    switch (type) {
+        case gl_const::kFloat: {
+            float v = 0.0f;
+            std::memcpy(&v, ptr, sizeof(v));
+            *out = v;
+            return true;
+        }
+        case gl_const::kFixed: {
+            int32_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            *out = core::FixedToFloat(v);
+            return true;
+        }
+        case gl_const::kShort: {
+            int16_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            *out = static_cast<float>(v);
+            return true;
+        }
+        case gl_const::kUnsignedShort: {
+            uint16_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            *out = static_cast<float>(v);
+            return true;
+        }
+        case gl_const::kByte: {
+            int8_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            *out = static_cast<float>(v);
+            return true;
+        }
+        case gl_const::kUnsignedByte: {
+            uint8_t v = 0;
+            std::memcpy(&v, ptr, sizeof(v));
+            *out = static_cast<float>(v);
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool ReadVertexVec4(
+    const VertexArrayDesc& arr,
+    size_t vertexIndex,
+    float defaultZ,
+    float defaultW,
+    std::array<float, 4>* out) {
+    if (!arr.enabled || arr.pointer == nullptr || arr.size <= 0 || arr.size > 4) {
+        return false;
+    }
+    const size_t compSize = ComponentByteSize(arr.type);
+    if (compSize == 0) {
+        return false;
+    }
+    const size_t byteStride = (arr.stride > 0)
+        ? static_cast<size_t>(arr.stride)
+        : static_cast<size_t>(arr.size) * compSize;
+    const uint8_t* elem = static_cast<const uint8_t*>(arr.pointer) + vertexIndex * byteStride;
+    (*out) = {0.0f, 0.0f, defaultZ, defaultW};
+    for (int32_t c = 0; c < arr.size; ++c) {
+        if (!ReadComponentAsFloat(elem + static_cast<size_t>(c) * compSize, arr.type, &(*out)[c])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::array<float, 4> TransformVec4(const core::Mat4& mat, const std::array<float, 4>& v) {
+    std::array<float, 4> out{};
+    for (size_t row = 0; row < 4; ++row) {
+        out[row] = mat.At(row, 0) * v[0] +
+                   mat.At(row, 1) * v[1] +
+                   mat.At(row, 2) * v[2] +
+                   mat.At(row, 3) * v[3];
+    }
+    return out;
+}
+
+size_t ReadElementIndex(const void* indices, uint32_t indexType, size_t pos) {
+    if (indexType == gl_const::kUnsignedByte) {
+        return static_cast<const uint8_t*>(indices)[pos];
+    }
+    if (indexType == gl_const::kUnsignedShort) {
+        uint16_t idx = 0;
+        std::memcpy(&idx, static_cast<const uint8_t*>(indices) + pos * sizeof(idx), sizeof(idx));
+        return idx;
+    }
+    uint32_t idx = 0;
+    std::memcpy(&idx, static_cast<const uint8_t*>(indices) + pos * sizeof(idx), sizeof(idx));
+    return idx;
+}
+
+bool MapVertexToScreenAndTexel(
+    const core::Mat4& mvp,
+    const core::Mat4& texMatrix,
+    const std::array<int32_t, 4>& viewport,
+    int32_t texWidth,
+    int32_t texHeight,
+    const VertexArrayDesc& posArr,
+    const VertexArrayDesc& uvArr,
+    size_t vertexIndex,
+    std::array<float, 2>* outScreen,
+    std::array<float, 2>* outTexel) {
+    std::array<float, 4> pos{};
+    std::array<float, 4> uv{};
+    if (!ReadVertexVec4(posArr, vertexIndex, 0.0f, 1.0f, &pos) ||
+        !ReadVertexVec4(uvArr, vertexIndex, 0.0f, 1.0f, &uv)) {
+        return false;
+    }
+    const auto clip = TransformVec4(mvp, pos);
+    if (!std::isfinite(clip[3]) || std::fabs(clip[3]) <= kEpsilon) {
+        return false;
+    }
+    const float invW = 1.0f / clip[3];
+    const float sx = 0.5f * static_cast<float>(viewport[2]) * clip[0] * invW;
+    const float sy = 0.5f * static_cast<float>(viewport[3]) * clip[1] * invW;
+
+    const auto tUv = TransformVec4(texMatrix, uv);
+    float u = tUv[0];
+    float v = tUv[1];
+    if (std::fabs(tUv[3]) > kEpsilon && tUv[3] != 1.0f) {
+        u /= tUv[3];
+        v /= tUv[3];
+    }
+    const float tx = u * static_cast<float>(texWidth);
+    const float ty = v * static_cast<float>(texHeight);
+    if (!std::isfinite(sx) || !std::isfinite(sy) || !std::isfinite(tx) || !std::isfinite(ty)) {
+        return false;
+    }
+    *outScreen = {sx, sy};
+    *outTexel = {tx, ty};
+    return true;
+}
+
 } // namespace
+
+TextureScale ComputeTextureScaleFromMatrix(
+    const std::array<int32_t, 4>& viewport,
+    const core::Mat4& mvp,
+    const core::Mat4& texMatrix,
+    int32_t texWidth,
+    int32_t texHeight) {
+    if (viewport[2] <= 0 || viewport[3] <= 0 || texWidth <= 0 || texHeight <= 0) {
+        return TextureScale{};
+    }
+    const float halfW = 0.5f * static_cast<float>(viewport[2]);
+    const float halfH = 0.5f * static_cast<float>(viewport[3]);
+
+    float sx = std::hypot(halfW * mvp.At(0, 0), halfH * mvp.At(1, 0));
+    float sy = std::hypot(halfW * mvp.At(0, 1), halfH * mvp.At(1, 1));
+
+    const float texAxisX = std::hypot(texMatrix.At(0, 0), texMatrix.At(1, 0));
+    const float texAxisY = std::hypot(texMatrix.At(0, 1), texMatrix.At(1, 1));
+    if (texAxisX > kEpsilon) {
+        sx /= texAxisX;
+    }
+    if (texAxisY > kEpsilon) {
+        sy /= texAxisY;
+    }
+
+    if (!std::isfinite(sx) || sx <= 0.0f) {
+        sx = 1.0f;
+    }
+    if (!std::isfinite(sy) || sy <= 0.0f) {
+        sy = 1.0f;
+    }
+    return TextureScale{sx, sy};
+}
+
+TextureScale ComputeDrawTextureScale(
+    const DrawStateSnapshot& snap,
+    size_t unit,
+    uint32_t drawMode,
+    size_t vertexStart,
+    size_t vertexCount,
+    const void* indices,
+    uint32_t indexType,
+    int32_t indexCount) {
+    const TextureMetadata& meta = (unit == 1) ? snap.texture1Meta : snap.textureMeta;
+    const core::Mat4& texMatrix = (unit == 1) ? snap.texMatrix1 : snap.texMatrix;
+    const VertexArrayDesc& uvArr = (unit == 1) ? snap.texCoordArray1 : snap.texCoordArray;
+
+    if (snap.viewport[2] <= 0 || snap.viewport[3] <= 0 || meta.width <= 0 || meta.height <= 0) {
+        return TextureScale{};
+    }
+
+    const bool useIndices = (indices != nullptr && indexCount > 0);
+    const size_t primVertCount = useIndices ? static_cast<size_t>(indexCount) : vertexCount;
+    size_t triCount = 0;
+    if (primVertCount >= 3) {
+        if (drawMode == gl_const::kTriangles) {
+            triCount = primVertCount / 3;
+        } else if (drawMode == gl_const::kTriangleStrip || drawMode == gl_const::kTriangleFan) {
+            triCount = primVertCount - 2;
+        }
+    }
+
+    const size_t maxTris = std::min(triCount, kMaxJacobianTriangles);
+    for (size_t t = 0; t < maxTris; ++t) {
+        size_t p0 = 0;
+        size_t p1 = 0;
+        size_t p2 = 0;
+        if (drawMode == gl_const::kTriangles) {
+            p0 = t * 3;
+            p1 = t * 3 + 1;
+            p2 = t * 3 + 2;
+        } else if (drawMode == gl_const::kTriangleStrip) {
+            p0 = t;
+            p1 = t + 1;
+            p2 = t + 2;
+        } else {
+            p0 = 0;
+            p1 = t + 1;
+            p2 = t + 2;
+        }
+
+        const size_t v0 = useIndices
+            ? ReadElementIndex(indices, indexType, p0)
+            : (vertexStart + p0);
+        const size_t v1 = useIndices
+            ? ReadElementIndex(indices, indexType, p1)
+            : (vertexStart + p1);
+        const size_t v2 = useIndices
+            ? ReadElementIndex(indices, indexType, p2)
+            : (vertexStart + p2);
+
+        if (useIndices && (v0 >= vertexCount || v1 >= vertexCount || v2 >= vertexCount)) {
+            continue;
+        }
+
+        std::array<float, 2> s0{}, s1{}, s2{};
+        std::array<float, 2> t0{}, t1{}, t2{};
+        if (!MapVertexToScreenAndTexel(
+                snap.mvp, texMatrix, snap.viewport, meta.width, meta.height,
+                snap.vertexArray, uvArr, v0, &s0, &t0) ||
+            !MapVertexToScreenAndTexel(
+                snap.mvp, texMatrix, snap.viewport, meta.width, meta.height,
+                snap.vertexArray, uvArr, v1, &s1, &t1) ||
+            !MapVertexToScreenAndTexel(
+                snap.mvp, texMatrix, snap.viewport, meta.width, meta.height,
+                snap.vertexArray, uvArr, v2, &s2, &t2)) {
+            break;
+        }
+
+        const float ds1x = s1[0] - s0[0];
+        const float ds1y = s1[1] - s0[1];
+        const float ds2x = s2[0] - s0[0];
+        const float ds2y = s2[1] - s0[1];
+
+        const float dt1x = t1[0] - t0[0];
+        const float dt1y = t1[1] - t0[1];
+        const float dt2x = t2[0] - t0[0];
+        const float dt2y = t2[1] - t0[1];
+
+        const float det = dt1x * dt2y - dt2x * dt1y;
+        if (!std::isfinite(det) || std::fabs(det) <= kEpsilon) {
+            continue;
+        }
+        const float invDet = 1.0f / det;
+        const float dSduX = (dt2y * ds1x - dt1y * ds2x) * invDet;
+        const float dSduY = (dt2y * ds1y - dt1y * ds2y) * invDet;
+        const float dSdvX = (-dt2x * ds1x + dt1x * ds2x) * invDet;
+        const float dSdvY = (-dt2x * ds1y + dt1x * ds2y) * invDet;
+
+        const float sx = std::hypot(dSduX, dSduY);
+        const float sy = std::hypot(dSdvX, dSdvY);
+        if (std::isfinite(sx) && std::isfinite(sy) && sx > 0.0f && sy > 0.0f) {
+            return TextureScale{sx, sy};
+        }
+    }
+
+    return ComputeTextureScaleFromMatrix(
+        snap.viewport, snap.mvp, texMatrix, meta.width, meta.height);
+}
 
 CapRouting ClassifyCapability(uint32_t cap) {
     switch (cap) {
@@ -454,17 +750,39 @@ void GlesStateMachine::BindTexture(uint32_t target, uint32_t texture) {
     }
 }
 
-void GlesStateMachine::TexImage2DFormat(
+void GlesStateMachine::TexImage2D(
     uint32_t target,
     int32_t level,
     int32_t /*internalFormat*/,
+    int32_t width,
+    int32_t height,
     uint32_t format) {
     if (target != gl_const::kTexture2D || level != 0) {
         return;
     }
     const uint32_t texId = boundTextures_[activeTextureUnit_];
     if (texId != 0) {
-        textureFormats_[texId] = format;
+        TextureMetadata meta;
+        meta.width = std::max<int32_t>(0, width);
+        meta.height = std::max<int32_t>(0, height);
+        meta.format = format;
+        meta.subImageUpdateCount = 0;
+        textureMetadata_[texId] = meta;
+    }
+}
+
+void GlesStateMachine::TexSubImage2D(uint32_t target, int32_t level) {
+    if (target != gl_const::kTexture2D || level != 0) {
+        return;
+    }
+    const uint32_t texId = boundTextures_[activeTextureUnit_];
+    if (texId == 0) {
+        return;
+    }
+    auto it = textureMetadata_.find(texId);
+    if (it != textureMetadata_.end() &&
+        it->second.subImageUpdateCount < std::numeric_limits<uint32_t>::max()) {
+        ++it->second.subImageUpdateCount;
     }
 }
 
@@ -475,7 +793,7 @@ void GlesStateMachine::DeleteTextures(size_t count, const uint32_t* textures) {
     for (size_t i = 0; i < count; ++i) {
         const uint32_t texId = textures[i];
         if (texId != 0) {
-            textureFormats_.erase(texId);
+            textureMetadata_.erase(texId);
             for (uint32_t& bound : boundTextures_) {
                 if (bound == texId) {
                     bound = 0;
@@ -589,6 +907,7 @@ void GlesStateMachine::Lightxv(uint32_t /*light*/, uint32_t /*pname*/, const int
 
 DrawStateSnapshot GlesStateMachine::BuildDrawState() const {
     DrawStateSnapshot snap;
+    snap.viewport = viewport_;
     snap.mvp = ComputeMvp();
     snap.texMatrix = textureStacks_[0].Top();
     snap.texMatrix1 = textureStacks_[1].Top();
@@ -598,6 +917,7 @@ DrawStateSnapshot GlesStateMachine::BuildDrawState() const {
                                bool* outAlpha,
                                uint32_t* outBound,
                                uint32_t* outEnvMode,
+                               TextureMetadata* outMeta,
                                VertexArrayDesc* outArray) {
         *outBound = boundTextures_[unit];
         *outUse = texture2DEnabled_[unit] &&
@@ -605,9 +925,16 @@ DrawStateSnapshot GlesStateMachine::BuildDrawState() const {
                   texCoordArrays_[unit].enabled &&
                   texCoordArrays_[unit].pointer != nullptr;
         if (*outUse) {
-            auto fmtIt = textureFormats_.find(*outBound);
-            *outAlpha = (fmtIt != textureFormats_.end() && fmtIt->second == gl_const::kAlpha);
+            auto metaIt = textureMetadata_.find(*outBound);
+            if (metaIt != textureMetadata_.end()) {
+                *outMeta = metaIt->second;
+                *outAlpha = (metaIt->second.format == gl_const::kAlpha);
+            } else {
+                *outMeta = TextureMetadata{};
+                *outAlpha = false;
+            }
         } else {
+            *outMeta = TextureMetadata{};
             *outAlpha = false;
         }
         *outEnvMode = texEnvMode_[unit];
@@ -620,6 +947,7 @@ DrawStateSnapshot GlesStateMachine::BuildDrawState() const {
         &snap.textureIsAlpha,
         &snap.boundTexture,
         &snap.texEnvMode,
+        &snap.textureMeta,
         &snap.texCoordArray);
     populateTexUnit(
         1,
@@ -627,6 +955,7 @@ DrawStateSnapshot GlesStateMachine::BuildDrawState() const {
         &snap.texture1IsAlpha,
         &snap.boundTexture1,
         &snap.texEnvMode1,
+        &snap.texture1Meta,
         &snap.texCoordArray1);
 
     snap.useColorArray = colorArray_.enabled && colorArray_.pointer != nullptr;

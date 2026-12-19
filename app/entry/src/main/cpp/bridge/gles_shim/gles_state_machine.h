@@ -34,7 +34,20 @@ struct VertexArrayDesc {
     const void* pointer = nullptr;
 };
 
+struct TextureMetadata {
+    int32_t width = 0;
+    int32_t height = 0;
+    uint32_t format = 0;
+    uint32_t subImageUpdateCount = 0;
+};
+
+struct TextureScale {
+    float x = 1.0f;
+    float y = 1.0f;
+};
+
 struct DrawStateSnapshot {
+    std::array<int32_t, 4> viewport{};
     core::Mat4 mvp = core::Mat4::Identity();
     core::Mat4 texMatrix = core::Mat4::Identity();
     core::Mat4 texMatrix1 = core::Mat4::Identity();
@@ -42,10 +55,12 @@ struct DrawStateSnapshot {
     bool textureIsAlpha = false;
     uint32_t boundTexture = 0;
     uint32_t texEnvMode = gl_const::kModulate;
+    TextureMetadata textureMeta{};
     bool useTexture1 = false;
     bool texture1IsAlpha = false;
     uint32_t boundTexture1 = 0;
     uint32_t texEnvMode1 = gl_const::kModulate;
+    TextureMetadata texture1Meta{};
     bool useColorArray = false;
     std::array<float, 4> currentColor{1.0f, 1.0f, 1.0f, 1.0f};
     bool alphaTestEnabled = false;
@@ -57,6 +72,39 @@ struct DrawStateSnapshot {
     VertexArrayDesc texCoordArray{};
     VertexArrayDesc texCoordArray1{};
 };
+
+// Computes per-axis magnification ratio (screen pixels per texel) from viewport,
+// MVP, texture matrix, and actual texture size (matrix-only fallback).
+// Returns {1, 1} when inputs are invalid or degenerate.
+TextureScale ComputeTextureScaleFromMatrix(
+    const std::array<int32_t, 4>& viewport,
+    const core::Mat4& mvp,
+    const core::Mat4& texMatrix,
+    int32_t texWidth,
+    int32_t texHeight);
+
+// Computes exact per-axis magnification ratio (screen pixels per texel) for the
+// given texture unit (0 or 1) from the draw call's vertex/texcoord geometry via
+// the 2D screen-to-texel Jacobian of the first non-degenerate triangle. Falls
+// back to ComputeTextureScaleFromMatrix when geometry is absent or degenerate.
+TextureScale ComputeDrawTextureScale(
+    const DrawStateSnapshot& snap,
+    size_t unit,
+    uint32_t drawMode,
+    size_t vertexStart,
+    size_t vertexCount,
+    const void* indices = nullptr,
+    uint32_t indexType = 0,
+    int32_t indexCount = 0);
+
+// Clamps per-axis scale for Sharp-Bilinear: axes with scale <= 1.0 (minification
+// or 1:1) clamp to 1.0 so the shader degrades cleanly to ordinary GL_LINEAR.
+inline constexpr TextureScale ClampSharpBilinearScale(TextureScale scale) {
+    return TextureScale{
+        scale.x > 1.0f ? scale.x : 1.0f,
+        scale.y > 1.0f ? scale.y : 1.0f,
+    };
+}
 
 // Converts `count` vertex attributes of `size` GLfixed (16.16) components
 // (respecting byte `stride`, or tightly packed when `stride == 0`) to floats.
@@ -112,7 +160,14 @@ public:
     // Texture units, viewport, color, texture env, alpha test & fixed-function misc
     void ActiveTexture(uint32_t texture);
     void BindTexture(uint32_t target, uint32_t texture);
-    void TexImage2DFormat(uint32_t target, int32_t level, int32_t internalFormat, uint32_t format);
+    void TexImage2D(
+        uint32_t target,
+        int32_t level,
+        int32_t internalFormat,
+        int32_t width,
+        int32_t height,
+        uint32_t format);
+    void TexSubImage2D(uint32_t target, int32_t level);
     void DeleteTextures(size_t count, const uint32_t* textures);
     void Viewport(int32_t x, int32_t y, int32_t width, int32_t height);
     void Scissor(
@@ -153,7 +208,7 @@ private:
     uint32_t clientActiveTextureUnit_ = 0;
     std::array<bool, kMaxTextureUnits> texture2DEnabled_{};
     std::array<uint32_t, kMaxTextureUnits> boundTextures_{};
-    std::unordered_map<uint32_t, uint32_t> textureFormats_;
+    std::unordered_map<uint32_t, TextureMetadata> textureMetadata_;
     std::array<int32_t, 4> viewport_{};
     std::array<int32_t, 4> scissorBox_{};
     bool scissorInitialized_ = false;

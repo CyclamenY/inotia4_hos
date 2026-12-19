@@ -59,6 +59,7 @@ struct Index {
   @State nativeVersion: string = inotia4Shell.getShellVersion();
   @State probeResult: string = 'Sandbox runtime auto-starts when libgame.so is present';
   @State showHud: boolean = false;
+  @State sharpBilinearEnabled: boolean = inotia4Shell.isSharpBilinearEnabled();
   @State showDisclaimer: boolean = true;
   @State showInputModal: boolean = false;
   @State inputRequestId: number = 0;
@@ -168,6 +169,15 @@ struct Index {
 
   private refreshRuntimeStatus(): void {
     this.runtimeStatus = inotia4Shell.getRuntimeStatus();
+    this.sharpBilinearEnabled = inotia4Shell.isSharpBilinearEnabled();
+  }
+
+  private toggleSharpBilinear(): void {
+    const nextEnabled: boolean = !this.sharpBilinearEnabled;
+    inotia4Shell.setSharpBilinearEnabled(nextEnabled);
+    this.sharpBilinearEnabled = inotia4Shell.isSharpBilinearEnabled();
+    hilog.info(HILOG_DOMAIN, HILOG_TAG, 'Sharp-Bilinear toggled enabled=%{public}s',
+      this.sharpBilinearEnabled ? 'true' : 'false');
   }
 
   private pollTextInputPrompt(): void {
@@ -333,6 +343,15 @@ struct Index {
             Text(this.probeResult)
               .fontSize(11)
               .fontColor('#A6F4C5')
+            if (this.sharpBilinearEnabled) {
+              Text('Filter: Sharp-Bilinear')
+                .fontSize(12)
+                .fontColor('#A6F4C5')
+            } else {
+              Text('Filter: GL_LINEAR')
+                .fontSize(12)
+                .fontColor('#D0D5DD')
+            }
             Row({ space: 8 }) {
               Button('Refresh')
                 .fontSize(12)
@@ -346,6 +365,25 @@ struct Index {
                 .onClick(() => {
                   this.runLoaderProbe();
                 })
+            }
+            Row({ space: 8 }) {
+              if (this.sharpBilinearEnabled) {
+                Button('Sharp: ON')
+                  .fontSize(12)
+                  .height(30)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.toggleSharpBilinear();
+                  })
+              } else {
+                Button('Sharp: OFF')
+                  .fontSize(12)
+                  .height(30)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.toggleSharpBilinear();
+                  })
+              }
               Button('Hide HUD')
                 .fontSize(12)
                 .height(30)

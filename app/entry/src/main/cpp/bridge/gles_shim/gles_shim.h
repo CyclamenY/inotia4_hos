@@ -23,6 +23,11 @@ void ResetGlesShimContext();
 void MarkFrameDirty();
 bool ConsumeFrameDirty();
 
+// Toggles Sharp-Bilinear magnification filtering for non-GL_ALPHA textures.
+// Enabled by default; disable to fall back to raw GL_LINEAR for A/B debugging.
+void SetSharpBilinearEnabled(bool enabled);
+bool IsSharpBilinearEnabled();
+
 // Draws a small colored + checkerboard-textured test quad using the GLES 1.1
 // shim pipeline (matrix stack, GL_FIXED vertex/texcoord arrays, shader, alpha test).
 void DrawShimTestPrimitive(int32_t viewportWidth, int32_t viewportHeight);

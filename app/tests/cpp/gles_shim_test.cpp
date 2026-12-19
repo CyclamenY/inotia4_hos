@@ -326,7 +326,7 @@ TEST(GlesSymbolTableTest, CoversAll58UniqueGlImportsAndOverridesSystemFallback) 
     EXPECT_NE(enableRes.address, 0xDEAD0000u);
 }
 
-TEST(GlesStateMachineTest, TexImage2DFormatAndDeleteTexturesTrackAlphaTexture) {
+TEST(GlesStateMachineTest, TexImage2DAndDeleteTexturesTrackAlphaTexture) {
     GlesStateMachine state;
 
     static const float kTexCoords[8] = {0, 0, 1, 0, 0, 1, 1, 1};
@@ -336,25 +336,41 @@ TEST(GlesStateMachineTest, TexImage2DFormatAndDeleteTexturesTrackAlphaTexture) {
 
     state.ActiveTexture(gl_const::kTexture0);
     state.BindTexture(gl_const::kTexture2D, 42);
-    state.TexImage2DFormat(gl_const::kTexture2D, 0, gl_const::kAlpha, gl_const::kAlpha);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kAlpha, 256, 128, gl_const::kAlpha);
 
     DrawStateSnapshot snap = state.BuildDrawState();
     EXPECT_TRUE(snap.textureIsAlpha);
+    EXPECT_EQ(snap.textureMeta.width, 256);
+    EXPECT_EQ(snap.textureMeta.height, 128);
+    EXPECT_EQ(snap.textureMeta.format, gl_const::kAlpha);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 0u);
 
-    // Mip levels > 0 must not alter level-0 base format tracking.
-    state.TexImage2DFormat(gl_const::kTexture2D, 1, gl_const::kRgba, gl_const::kRgba);
-    EXPECT_TRUE(state.BuildDrawState().textureIsAlpha);
+    // Mip levels > 0 must not alter level-0 base format or dimensions tracking.
+    state.TexImage2D(gl_const::kTexture2D, 1, gl_const::kRgba, 128, 64, gl_const::kRgba);
+    snap = state.BuildDrawState();
+    EXPECT_TRUE(snap.textureIsAlpha);
+    EXPECT_EQ(snap.textureMeta.width, 256);
+    EXPECT_EQ(snap.textureMeta.height, 128);
 
-    // Level 0 re-upload with RGBA clears alpha-only flag.
-    state.TexImage2DFormat(gl_const::kTexture2D, 0, gl_const::kRgba, gl_const::kRgba);
-    EXPECT_FALSE(state.BuildDrawState().textureIsAlpha);
+    // Level 0 re-upload with RGBA clears alpha-only flag and updates dimensions.
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 640, 360, gl_const::kRgba);
+    snap = state.BuildDrawState();
+    EXPECT_FALSE(snap.textureIsAlpha);
+    EXPECT_EQ(snap.textureMeta.width, 640);
+    EXPECT_EQ(snap.textureMeta.height, 360);
+    EXPECT_EQ(snap.textureMeta.format, gl_const::kRgba);
 
-    // Deleting texture removes cached format even if ID is reused later.
-    state.TexImage2DFormat(gl_const::kTexture2D, 0, gl_const::kAlpha, gl_const::kAlpha);
+    // Deleting texture removes cached metadata even if ID is reused later.
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kAlpha, 128, 128, gl_const::kAlpha);
     EXPECT_TRUE(state.BuildDrawState().textureIsAlpha);
     const uint32_t texId = 42;
     state.DeleteTextures(1, &texId);
-    EXPECT_FALSE(state.BuildDrawState().textureIsAlpha);
+    snap = state.BuildDrawState();
+    EXPECT_FALSE(snap.textureIsAlpha);
+    EXPECT_EQ(snap.textureMeta.width, 0);
+    EXPECT_EQ(snap.textureMeta.height, 0);
+    EXPECT_EQ(snap.textureMeta.format, 0u);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 0u);
 }
 
 TEST(GlesStateMachineTest, BuildsDrawStateForMultiTextureUnit1AndPerUnitTexMatrix) {
@@ -363,10 +379,13 @@ TEST(GlesStateMachineTest, BuildsDrawStateForMultiTextureUnit1AndPerUnitTexMatri
     static const float kUv0[8] = {0, 0, 1, 0, 0, 1, 1, 1};
     static const float kUv1[8] = {0.2f, 0.2f, 0.8f, 0.2f, 0.2f, 0.8f, 0.8f, 0.8f};
 
+    state.Viewport(10, 20, 1280, 720);
+
     state.ActiveTexture(gl_const::kTexture0);
     state.SetCapability(gl_const::kTexture2D, true);
     state.BindTexture(gl_const::kTexture2D, 10);
-    state.TexImage2DFormat(gl_const::kTexture2D, 0, gl_const::kRgba, gl_const::kRgba);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 320, 240, gl_const::kRgba);
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
     state.TexEnvx(gl_const::kTextureEnv, gl_const::kTextureEnvMode, static_cast<int32_t>(gl_const::kReplace));
     state.ClientActiveTexture(gl_const::kTexture0);
     state.EnableClientState(gl_const::kTextureCoordArray);
@@ -378,29 +397,49 @@ TEST(GlesStateMachineTest, BuildsDrawStateForMultiTextureUnit1AndPerUnitTexMatri
     state.ActiveTexture(gl_const::kTexture1);
     state.SetCapability(gl_const::kTexture2D, true);
     state.BindTexture(gl_const::kTexture2D, 20);
-    state.TexImage2DFormat(gl_const::kTexture2D, 0, gl_const::kAlpha, gl_const::kAlpha);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kAlpha, 1024, 512, gl_const::kAlpha);
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
     state.TexEnvx(gl_const::kTextureEnv, gl_const::kTextureEnvMode, static_cast<int32_t>(gl_const::kModulate));
     state.ClientActiveTexture(gl_const::kTexture1);
     state.EnableClientState(gl_const::kTextureCoordArray);
     state.TexCoordPointer(2, gl_const::kFloat, 0, kUv1);
 
     const DrawStateSnapshot snap = state.BuildDrawState();
+    EXPECT_EQ(snap.viewport[0], 10);
+    EXPECT_EQ(snap.viewport[1], 20);
+    EXPECT_EQ(snap.viewport[2], 1280);
+    EXPECT_EQ(snap.viewport[3], 720);
+
     EXPECT_TRUE(snap.useTexture);
     EXPECT_FALSE(snap.textureIsAlpha);
     EXPECT_EQ(snap.boundTexture, 10u);
     EXPECT_EQ(snap.texEnvMode, gl_const::kReplace);
+    EXPECT_EQ(snap.textureMeta.width, 320);
+    EXPECT_EQ(snap.textureMeta.height, 240);
+    EXPECT_EQ(snap.textureMeta.format, gl_const::kRgba);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 1u);
     EXPECT_FLOAT_EQ(snap.texMatrix.m[0], 2.0f);
 
     EXPECT_TRUE(snap.useTexture1);
     EXPECT_TRUE(snap.texture1IsAlpha);
     EXPECT_EQ(snap.boundTexture1, 20u);
     EXPECT_EQ(snap.texEnvMode1, gl_const::kModulate);
+    EXPECT_EQ(snap.texture1Meta.width, 1024);
+    EXPECT_EQ(snap.texture1Meta.height, 512);
+    EXPECT_EQ(snap.texture1Meta.format, gl_const::kAlpha);
+    EXPECT_EQ(snap.texture1Meta.subImageUpdateCount, 2u);
     EXPECT_EQ(snap.texCoordArray1.pointer, kUv1);
     EXPECT_FLOAT_EQ(snap.texMatrix1.m[0], 1.0f);
 
     const uint32_t deletedTex1 = 20;
     state.DeleteTextures(1, &deletedTex1);
-    EXPECT_FALSE(state.BuildDrawState().useTexture1);
+    const DrawStateSnapshot afterDelete = state.BuildDrawState();
+    EXPECT_FALSE(afterDelete.useTexture1);
+    EXPECT_EQ(afterDelete.texture1Meta.width, 0);
+    EXPECT_EQ(afterDelete.texture1Meta.subImageUpdateCount, 0u);
+    // Unit 0 metadata remains unaffected.
+    EXPECT_EQ(afterDelete.textureMeta.subImageUpdateCount, 1u);
 }
 
 TEST(GlesStateMachineTest, TracksBlendFuncAndScissorClampingWithIntegerQueries) {
@@ -438,6 +477,215 @@ TEST(GlesStateMachineTest, TracksBlendFuncAndScissorClampingWithIntegerQueries) 
     EXPECT_EQ(box[1], 34);
     EXPECT_EQ(box[2], 0);
     EXPECT_EQ(box[3], 240);
+}
+
+TEST(GlesStateMachineTest, TracksTexSubImage2DCounterResetAndEdgeCases) {
+    GlesStateMachine state;
+    static const float kUv[8] = {0, 0, 1, 0, 0, 1, 1, 1};
+
+    state.SetCapability(gl_const::kTexture2D, true);
+    state.EnableClientState(gl_const::kTextureCoordArray);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, kUv);
+
+    // Calling TexSubImage2D on an untracked texture ID does not fabricate bogus metadata.
+    state.BindTexture(gl_const::kTexture2D, 99);
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
+    DrawStateSnapshot snap = state.BuildDrawState();
+    EXPECT_EQ(snap.textureMeta.width, 0);
+    EXPECT_EQ(snap.textureMeta.height, 0);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 0u);
+
+    // Negative dimensions clamp safely to 0.
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgb, -16, 128, gl_const::kRgb);
+    snap = state.BuildDrawState();
+    EXPECT_EQ(snap.textureMeta.width, 0);
+    EXPECT_EQ(snap.textureMeta.height, 128);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 0u);
+
+    // Increment count on level-0 GL_TEXTURE_2D only; mip > 0 and non-2D targets are ignored.
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
+    state.TexSubImage2D(gl_const::kTexture2D, 1);
+    state.TexSubImage2D(0x0DE0 /* GL_TEXTURE_1D */, 0);
+    EXPECT_EQ(state.BuildDrawState().textureMeta.subImageUpdateCount, 2u);
+
+    // Level-0 TexImage2D resets subImageUpdateCount back to 0.
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgb, 300, 200, gl_const::kRgb);
+    snap = state.BuildDrawState();
+    EXPECT_EQ(snap.textureMeta.width, 300);
+    EXPECT_EQ(snap.textureMeta.height, 200);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 0u);
+
+    // Deleting and reusing the texture ID starts fresh without stale metadata.
+    state.TexSubImage2D(gl_const::kTexture2D, 0);
+    EXPECT_EQ(state.BuildDrawState().textureMeta.subImageUpdateCount, 1u);
+    const uint32_t texId = 99;
+    state.DeleteTextures(1, &texId);
+    state.BindTexture(gl_const::kTexture2D, 99);
+    snap = state.BuildDrawState();
+    EXPECT_EQ(snap.textureMeta.width, 0);
+    EXPECT_EQ(snap.textureMeta.subImageUpdateCount, 0u);
+}
+
+TEST(GlesStateMachineTest, ComputesMatrixScaleWithPerAxisMinificationAndInvalidGuards) {
+    const std::array<int32_t, 4> vp = {0, 0, 1200, 600};
+    const auto mvp = inotia4::core::Mat4::Ortho(0.0f, 400.0f, 300.0f, 0.0f, -1.0f, 1.0f);
+    const auto identity = inotia4::core::Mat4::Identity();
+
+    const TextureScale s = ComputeTextureScaleFromMatrix(vp, mvp, identity, 512, 512);
+    EXPECT_NEAR(s.x, 3.0f, 1e-4f);
+    EXPECT_NEAR(s.y, 2.0f, 1e-4f);
+
+    // Texture matrix scaling UVs by 2x halves screen-pixels-per-texel.
+    const auto texScale2x = inotia4::core::Mat4::Scale(2.0f, 0.5f, 1.0f);
+    const TextureScale sScaled = ComputeTextureScaleFromMatrix(vp, mvp, texScale2x, 512, 512);
+    EXPECT_NEAR(sScaled.x, 1.5f, 1e-4f);
+    EXPECT_NEAR(sScaled.y, 4.0f, 1e-4f);
+
+    // Non-uniform viewport: X magnified (2.0), Y minified (0.5) -> clamped to (2.0, 1.0).
+    const std::array<int32_t, 4> wideShortVp = {0, 0, 800, 150};
+    const TextureScale mixed = ComputeTextureScaleFromMatrix(wideShortVp, mvp, identity, 512, 512);
+    EXPECT_NEAR(mixed.x, 2.0f, 1e-4f);
+    EXPECT_NEAR(mixed.y, 0.5f, 1e-4f);
+    const TextureScale clampedMixed = ClampSharpBilinearScale(mixed);
+    EXPECT_FLOAT_EQ(clampedMixed.x, 2.0f);
+    EXPECT_FLOAT_EQ(clampedMixed.y, 1.0f);
+
+    // Exact 1.0 boundary and sub-1.0 minification degrade cleanly to 1.0.
+    const TextureScale clampedMin = ClampSharpBilinearScale(TextureScale{1.0f, 0.25f});
+    EXPECT_FLOAT_EQ(clampedMin.x, 1.0f);
+    EXPECT_FLOAT_EQ(clampedMin.y, 1.0f);
+
+    // Invalid viewport or texture dimensions return safe {1, 1}.
+    EXPECT_FLOAT_EQ(ComputeTextureScaleFromMatrix({0, 0, 0, 600}, mvp, identity, 512, 512).x, 1.0f);
+    EXPECT_FLOAT_EQ(ComputeTextureScaleFromMatrix(vp, mvp, identity, 0, 512).y, 1.0f);
+    EXPECT_FLOAT_EQ(ComputeTextureScaleFromMatrix(vp, mvp, identity, 512, -1).x, 1.0f);
+}
+
+TEST(GlesStateMachineTest, ComputesDrawScaleFromGeometryForStretchShrinkFlipRotateAndIndexed) {
+    GlesStateMachine state;
+    state.Viewport(0, 0, 1000, 500);
+    state.MatrixMode(gl_const::kProjection);
+    state.LoadIdentity();
+    state.Orthox(0, FloatToFixed(500.0f), FloatToFixed(250.0f), 0, FloatToFixed(-1.0f), FloatToFixed(1.0f));
+
+    state.ActiveTexture(gl_const::kTexture0);
+    state.SetCapability(gl_const::kTexture2D, true);
+    state.BindTexture(gl_const::kTexture2D, 1);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 200, 100, gl_const::kRgba);
+    state.EnableClientState(gl_const::kVertexArray);
+    state.ClientActiveTexture(gl_const::kTexture0);
+    state.EnableClientState(gl_const::kTextureCoordArray);
+
+    // 1. Stretched quad: 100x50 logic (=200x100 px) sampling 20x25 texels -> scale (10, 4).
+    const float quadPos[8] = {0, 0, 100, 0, 0, 50, 100, 50};
+    const float quadUv[8] = {0.0f, 0.0f, 0.1f, 0.0f, 0.0f, 0.25f, 0.1f, 0.25f};
+    state.VertexPointer(2, gl_const::kFloat, 0, quadPos);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, quadUv);
+    DrawStateSnapshot snap = state.BuildDrawState();
+    TextureScale s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangleStrip, 0, 4);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    // 2. Shrunk icon inside magnified UI ortho: 40x20 logic (=80x40 px) sampling full 200x100 texels
+    //    -> true scale is (0.4, 0.4) <= 1.0 even though MVP scale is 2.0!
+    const float shrunkPos[8] = {0, 0, 40, 0, 0, 20, 40, 20};
+    const float fullUv[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    state.VertexPointer(2, gl_const::kFloat, 0, shrunkPos);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, fullUv);
+    snap = state.BuildDrawState();
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangleStrip, 0, 4);
+    EXPECT_NEAR(s.x, 0.4f, 1e-3f);
+    EXPECT_NEAR(s.y, 0.4f, 1e-3f);
+    EXPECT_FLOAT_EQ(ClampSharpBilinearScale(s).x, 1.0f);
+    EXPECT_FLOAT_EQ(ClampSharpBilinearScale(s).y, 1.0f);
+
+    // 3. Atlas half-pixel inset UV: (srcX + 0.5)/texW .. (srcX + srcW - 0.5)/texW
+    //    srcW = 50 -> span = 49 texels mapped onto 49*2 = 98 px -> scale = 2.0.
+    const float insetPos[8] = {0, 0, 49, 0, 0, 19, 49, 19};
+    const float insetUv[8] = {
+        10.5f / 200.0f, 20.5f / 100.0f,
+        59.5f / 200.0f, 20.5f / 100.0f,
+        10.5f / 200.0f, 39.5f / 100.0f,
+        59.5f / 200.0f, 39.5f / 100.0f,
+    };
+    state.VertexPointer(2, gl_const::kFloat, 0, insetPos);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, insetUv);
+    snap = state.BuildDrawState();
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangleStrip, 0, 4);
+    EXPECT_NEAR(s.x, 2.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 2.0f, 1e-3f);
+
+    // 4. Horizontally flipped UV still yields positive magnification factor.
+    const float flippedUv[8] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+    state.VertexPointer(2, gl_const::kFloat, 0, quadPos);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, flippedUv);
+    snap = state.BuildDrawState();
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangleStrip, 0, 4);
+    EXPECT_NEAR(s.x, 1.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 1.0f, 1e-3f);
+
+    // 5. Rotated 90-degree sprite: length of dS/dU and dS/dV stays rotation-invariant.
+    const float rotPos[8] = {0, 0, 0, 100, -50, 0, -50, 100};
+    state.VertexPointer(2, gl_const::kFloat, 0, rotPos);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, quadUv);
+    snap = state.BuildDrawState();
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangleStrip, 0, 4);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    // 6. Degenerate first triangle skipped; uses second valid triangle in GL_TRIANGLES.
+    const float degenPos[12] = {
+        0, 0, 0, 0, 0, 0,
+        0, 0, 100, 0, 0, 50,
+    };
+    const float degenUv[12] = {
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0.1f, 0, 0, 0.25f,
+    };
+    state.VertexPointer(2, gl_const::kFloat, 0, degenPos);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, degenUv);
+    snap = state.BuildDrawState();
+    s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangles, 0, 6);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    // 7. Indexed GL_UNSIGNED_SHORT draw call and fallback for GL_POINTS.
+    const std::array<uint16_t, 6> indices = {3, 4, 5, 3, 4, 5};
+    s = ComputeDrawTextureScale(
+        snap, 0, gl_const::kTriangles, 0, 6, indices.data(), gl_const::kUnsignedShort, 6);
+    EXPECT_NEAR(s.x, 10.0f, 1e-3f);
+    EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+
+    const TextureScale fallback = ComputeDrawTextureScale(snap, 0, gl_const::kPoints, 0, 1);
+    EXPECT_NEAR(fallback.x, 2.0f, 1e-3f);
+    EXPECT_NEAR(fallback.y, 2.0f, 1e-3f);
+
+    // 8. Independent scale calculation on texture unit 1 with GL_FIXED attributes.
+    state.ActiveTexture(gl_const::kTexture1);
+    state.SetCapability(gl_const::kTexture2D, true);
+    state.BindTexture(gl_const::kTexture2D, 2);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgb, 50, 50, gl_const::kRgb);
+    state.ClientActiveTexture(gl_const::kTexture1);
+    state.EnableClientState(gl_const::kTextureCoordArray);
+    const std::array<int32_t, 8> posFixed = {
+        0, 0,
+        FloatToFixed(100.0f), 0,
+        0, FloatToFixed(100.0f),
+        FloatToFixed(100.0f), FloatToFixed(100.0f),
+    };
+    const std::array<int32_t, 8> uv1Fixed = {
+        0, 0,
+        FloatToFixed(1.0f), 0,
+        0, FloatToFixed(1.0f),
+        FloatToFixed(1.0f), FloatToFixed(1.0f),
+    };
+    state.VertexPointer(2, gl_const::kFixed, 0, posFixed.data());
+    state.TexCoordPointer(2, gl_const::kFixed, 0, uv1Fixed.data());
+    snap = state.BuildDrawState();
+    const TextureScale s1 = ComputeDrawTextureScale(snap, 1, gl_const::kTriangleStrip, 0, 4);
+    EXPECT_NEAR(s1.x, 4.0f, 1e-3f);
+    EXPECT_NEAR(s1.y, 4.0f, 1e-3f);
 }
 
 } // namespace

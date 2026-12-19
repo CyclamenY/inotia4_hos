@@ -324,6 +324,27 @@ napi_value CreateNapiBool(napi_env env, bool value) {
     return result;
 }
 
+napi_value SetSharpBilinearEnabled(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) {
+        return nullptr;
+    }
+    bool enabled = true;
+    if (napi_get_value_bool(env, args[0], &enabled) != napi_ok) {
+        return nullptr;
+    }
+    inotia4::bridge::gles_shim::SetSharpBilinearEnabled(enabled);
+    inotia4::bridge::gles_shim::MarkFrameDirty();
+    OH_LOG_INFO(LOG_APP, "Sharp-Bilinear enabled=%{public}s", enabled ? "true" : "false");
+    return nullptr;
+}
+
+napi_value IsSharpBilinearEnabled(napi_env env, napi_callback_info /*info*/) {
+    return CreateNapiBool(env, inotia4::bridge::gles_shim::IsSharpBilinearEnabled());
+}
+
 napi_value CreateNapiString(napi_env env, const std::string& text) {
     napi_value result = nullptr;
     napi_create_string_utf8(env, text.c_str(), text.size(), &result);
@@ -450,6 +471,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"onAppBackground", nullptr, OnAppBackground, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"onAppDestroy", nullptr, OnAppDestroy, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getRuntimeStatus", nullptr, GetRuntimeStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setSharpBilinearEnabled", nullptr, SetSharpBilinearEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"isSharpBilinearEnabled", nullptr, IsSharpBilinearEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollTextInputRequest", nullptr, PollTextInputRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitTextInputResult", nullptr, SubmitTextInputResult, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSafeInsets", nullptr, SetSafeInsets, nullptr, nullptr, nullptr, napi_default, nullptr},
