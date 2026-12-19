@@ -39,6 +39,7 @@ add_library(inotia4_shell SHARED
     runtime/game_runtime_host.cpp
     bridge/loader/elf_loader.cpp
     bridge/bionic_compat/bionic_compat.cpp
+    bridge/gles_shim/gles_post_process.cpp
     bridge/gles_shim/gles_shim.cpp
     bridge/jni_bridge/jni_bridge.cpp
     bridge/jni_bridge/ohos_font_rasterizer.cpp

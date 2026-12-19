@@ -316,6 +316,229 @@ TextureScale ComputeDrawTextureScale(
         snap.viewport, snap.mvp, texMatrix, meta.width, meta.height);
 }
 
+bool IsValidTextureFilterMode(int32_t rawMode) {
+    return rawMode >= static_cast<int32_t>(TextureFilterMode::kLinear) &&
+           rawMode <= static_cast<int32_t>(TextureFilterMode::kFsr);
+}
+
+TextureFilterMode ClampTextureFilterMode(int32_t rawMode) {
+    if (IsValidTextureFilterMode(rawMode)) {
+        return static_cast<TextureFilterMode>(rawMode);
+    }
+    return TextureFilterMode::kSharpBilinear;
+}
+
+TextureFilterMode ResolveEffectiveFilterMode(TextureFilterMode requested, int32_t glesMajorVersion) {
+    if (glesMajorVersion < 3 &&
+        (requested == TextureFilterMode::kMmpx || requested == TextureFilterMode::kFsr)) {
+        return TextureFilterMode::kSharpBilinear;
+    }
+    return requested;
+}
+
+const char* TextureFilterModeName(TextureFilterMode mode) {
+    switch (mode) {
+        case TextureFilterMode::kLinear: return "GL_LINEAR";
+        case TextureFilterMode::kSharpBilinear: return "Sharp-Bilinear";
+        case TextureFilterMode::kMmpx: return "MMPX";
+        case TextureFilterMode::kFsr: return "FSR 1.0";
+        default: return "Unknown";
+    }
+}
+
+FboDimensions ComputeMmpxFboSize(
+    int32_t srcTexWidth,
+    int32_t srcTexHeight,
+    int32_t maxTextureSize) {
+    if (srcTexWidth <= 0 || srcTexHeight <= 0) {
+        return FboDimensions{};
+    }
+    const int64_t outW = static_cast<int64_t>(srcTexWidth) * 2;
+    const int64_t outH = static_cast<int64_t>(srcTexHeight) * 2;
+    if (outW > std::numeric_limits<int32_t>::max() ||
+        outH > std::numeric_limits<int32_t>::max()) {
+        return FboDimensions{};
+    }
+    if (maxTextureSize > 0 && (outW > maxTextureSize || outH > maxTextureSize)) {
+        return FboDimensions{};
+    }
+    return FboDimensions{static_cast<int32_t>(outW), static_cast<int32_t>(outH)};
+}
+
+FboDimensions ComputeFsrFboSize(
+    int32_t viewportWidth,
+    int32_t viewportHeight,
+    int32_t maxTextureSize) {
+    if (viewportWidth <= 0 || viewportHeight <= 0) {
+        return FboDimensions{};
+    }
+    if (maxTextureSize > 0 &&
+        (viewportWidth > maxTextureSize || viewportHeight > maxTextureSize)) {
+        return FboDimensions{};
+    }
+    return FboDimensions{viewportWidth, viewportHeight};
+}
+
+bool NeedsFboRebuild(const FboDimensions& current, const FboDimensions& desired) {
+    return desired.IsValid() && current != desired;
+}
+
+WorldLayerDrawInfo EvaluateWorldLayerDraw(
+    const DrawStateSnapshot& snap,
+    uint32_t drawMode,
+    size_t vertexStart,
+    size_t vertexCount,
+    const void* indices,
+    uint32_t indexType,
+    int32_t indexCount,
+    uint32_t minSubImageUpdates) {
+    WorldLayerDrawInfo info;
+
+    // Must be a non-GL_ALPHA unit-0 draw with valid metadata and viewport.
+    // A secondary unit-1 texture is only allowed when it is a uniform 1x1 non-alpha
+    // color-tint/dummy texture (preserved during the final composite pass); real
+    // multi-texture lightmaps/masks (size > 1x1 or GL_ALPHA) are excluded.
+    if (!snap.useTexture || snap.textureIsAlpha) {
+        return info;
+    }
+    if (snap.useTexture1) {
+        const bool isUniformTintUnit1 =
+            !snap.texture1IsAlpha &&
+            snap.texture1Meta.format != gl_const::kAlpha &&
+            snap.texture1Meta.width == 1 &&
+            snap.texture1Meta.height == 1;
+        if (!isUniformTintUnit1) {
+            return info;
+        }
+    }
+    const TextureMetadata& meta = snap.textureMeta;
+    if (meta.format == gl_const::kAlpha || meta.width <= 0 || meta.height <= 0) {
+        return info;
+    }
+    if (meta.subImageUpdateCount < minSubImageUpdates) {
+        return info;
+    }
+    const int32_t vpW = snap.viewport[2];
+    const int32_t vpH = snap.viewport[3];
+    if (vpW <= 0 || vpH <= 0) {
+        return info;
+    }
+    if (!snap.vertexArray.enabled || snap.vertexArray.pointer == nullptr ||
+        !snap.texCoordArray.enabled || snap.texCoordArray.pointer == nullptr) {
+        return info;
+    }
+
+    // World software framebuffer blits are single-quad primitives (3..6 vertices/indices).
+    if (drawMode != gl_const::kTriangles &&
+        drawMode != gl_const::kTriangleStrip &&
+        drawMode != gl_const::kTriangleFan) {
+        return info;
+    }
+    const bool useIndices = (indices != nullptr && indexCount > 0);
+    const size_t primVertCount = useIndices ? static_cast<size_t>(indexCount) : vertexCount;
+    if (primVertCount < 3 || primVertCount > 6) {
+        return info;
+    }
+
+    float minNdcX = std::numeric_limits<float>::infinity();
+    float maxNdcX = -std::numeric_limits<float>::infinity();
+    float minNdcY = std::numeric_limits<float>::infinity();
+    float maxNdcY = -std::numeric_limits<float>::infinity();
+    float minU = std::numeric_limits<float>::infinity();
+    float maxU = -std::numeric_limits<float>::infinity();
+    float minV = std::numeric_limits<float>::infinity();
+    float maxV = -std::numeric_limits<float>::infinity();
+
+    for (size_t i = 0; i < primVertCount; ++i) {
+        const size_t vIdx = useIndices
+            ? ReadElementIndex(indices, indexType, i)
+            : (vertexStart + i);
+        if (useIndices && vIdx >= vertexCount) {
+            return info;
+        }
+        std::array<float, 4> pos{};
+        std::array<float, 4> uv{};
+        if (!ReadVertexVec4(snap.vertexArray, vIdx, 0.0f, 1.0f, &pos) ||
+            !ReadVertexVec4(snap.texCoordArray, vIdx, 0.0f, 1.0f, &uv)) {
+            return info;
+        }
+        const auto clip = TransformVec4(snap.mvp, pos);
+        if (!std::isfinite(clip[3]) || clip[3] <= kEpsilon) {
+            return info;
+        }
+        const float invW = 1.0f / clip[3];
+        const float ndcX = clip[0] * invW;
+        const float ndcY = clip[1] * invW;
+        const auto tUv = TransformVec4(snap.texMatrix, uv);
+        float u = tUv[0];
+        float v = tUv[1];
+        if (std::fabs(tUv[3]) > kEpsilon && tUv[3] != 1.0f) {
+            u /= tUv[3];
+            v /= tUv[3];
+        }
+        if (!std::isfinite(ndcX) || !std::isfinite(ndcY) ||
+            !std::isfinite(u) || !std::isfinite(v)) {
+            return info;
+        }
+        minNdcX = std::min(minNdcX, ndcX);
+        maxNdcX = std::max(maxNdcX, ndcX);
+        minNdcY = std::min(minNdcY, ndcY);
+        maxNdcY = std::max(maxNdcY, ndcY);
+        minU = std::min(minU, u);
+        maxU = std::max(maxU, u);
+        minV = std::min(minV, v);
+        maxV = std::max(maxV, v);
+    }
+
+    if (!(maxU > minU && maxV > minV)) {
+        return info;
+    }
+
+    const float clampedMinX = std::clamp(minNdcX, -1.0f, 1.0f);
+    const float clampedMaxX = std::clamp(maxNdcX, -1.0f, 1.0f);
+    const float clampedMinY = std::clamp(minNdcY, -1.0f, 1.0f);
+    const float clampedMaxY = std::clamp(maxNdcY, -1.0f, 1.0f);
+
+    const float coverW = std::max(0.0f, (clampedMaxX - clampedMinX) * 0.5f);
+    const float coverH = std::max(0.0f, (clampedMaxY - clampedMinY) * 0.5f);
+    const float coverArea = coverW * coverH;
+
+    info.coverWidth = coverW;
+    info.coverHeight = coverH;
+    info.coverArea = coverArea;
+    info.uvMinX = minU;
+    info.uvMinY = minV;
+    info.uvMaxX = maxU;
+    info.uvMaxY = maxV;
+
+    const float majorCover = std::max(coverW, coverH);
+    const float minorCover = std::min(coverW, coverH);
+    if (majorCover < kWorldLayerMinMajorCoverage ||
+        minorCover < kWorldLayerMinMinorCoverage ||
+        coverArea < kWorldLayerMinAreaCoverage) {
+        return info;
+    }
+
+    // Require magnification on at least one axis so minified layers skip upscaling passes.
+    const TextureScale scale = ComputeDrawTextureScale(
+        snap, 0, drawMode, vertexStart, vertexCount, indices, indexType, indexCount);
+    if (scale.x <= 1.0f && scale.y <= 1.0f) {
+        return info;
+    }
+
+    const float pxMinX = (clampedMinX * 0.5f + 0.5f) * static_cast<float>(vpW);
+    const float pxMaxX = (clampedMaxX * 0.5f + 0.5f) * static_cast<float>(vpW);
+    const float pxMinY = (clampedMinY * 0.5f + 0.5f) * static_cast<float>(vpH);
+    const float pxMaxY = (clampedMaxY * 0.5f + 0.5f) * static_cast<float>(vpH);
+
+    info.clipMinX = std::clamp(static_cast<int32_t>(std::floor(pxMinX)), 0, vpW - 1);
+    info.clipMinY = std::clamp(static_cast<int32_t>(std::floor(pxMinY)), 0, vpH - 1);
+    info.clipMaxX = std::clamp(static_cast<int32_t>(std::ceil(pxMaxX)) - 1, info.clipMinX, vpW - 1);
+    info.clipMaxY = std::clamp(static_cast<int32_t>(std::ceil(pxMaxY)) - 1, info.clipMinY, vpH - 1);
+    info.isWorldLayer = true;
+    return info;
+}
+
 CapRouting ClassifyCapability(uint32_t cap) {
     switch (cap) {
         case gl_const::kTexture2D:

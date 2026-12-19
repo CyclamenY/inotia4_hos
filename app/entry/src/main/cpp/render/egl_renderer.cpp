@@ -148,6 +148,69 @@ void EglRenderer::StopRenderThread(bool shutdownGame) {
     }
 }
 
+bool EglRenderer::TryCreateEglContext(
+    EGLNativeWindowType eglWindow,
+    const EGLint* surfaceAttribs,
+    int32_t requestedMajorVersion) {
+    const EGLint renderableBit = (requestedMajorVersion >= 3)
+        ? EGL_OPENGL_ES3_BIT
+        : EGL_OPENGL_ES2_BIT;
+    const EGLint configAttribs[] = {
+        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+        EGL_RENDERABLE_TYPE, renderableBit,
+        EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8,
+        EGL_BLUE_SIZE, 8,
+        EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, 16,
+        EGL_NONE
+    };
+
+    EGLConfig chosenConfig = nullptr;
+    EGLint numConfigs = 0;
+    if (!eglChooseConfig(display_, configAttribs, &chosenConfig, 1, &numConfigs) || numConfigs <= 0) {
+        OH_LOG_WARN(LOG_APP,
+                    "eglChooseConfig failed for GLES %{public}d.0: 0x%{public}x",
+                    requestedMajorVersion, eglGetError());
+        return false;
+    }
+
+    EGLSurface createdSurface = eglCreateWindowSurface(display_, chosenConfig, eglWindow, surfaceAttribs);
+    if (createdSurface == EGL_NO_SURFACE) {
+        OH_LOG_WARN(LOG_APP,
+                    "eglCreateWindowSurface failed for GLES %{public}d.0: 0x%{public}x",
+                    requestedMajorVersion, eglGetError());
+        return false;
+    }
+
+    const EGLint contextAttribs[] = {
+        EGL_CONTEXT_CLIENT_VERSION, requestedMajorVersion,
+        EGL_NONE
+    };
+    EGLContext createdContext = eglCreateContext(display_, chosenConfig, EGL_NO_CONTEXT, contextAttribs);
+    if (createdContext == EGL_NO_CONTEXT) {
+        OH_LOG_WARN(LOG_APP,
+                    "eglCreateContext failed for GLES %{public}d.0: 0x%{public}x",
+                    requestedMajorVersion, eglGetError());
+        eglDestroySurface(display_, createdSurface);
+        return false;
+    }
+
+    if (!eglMakeCurrent(display_, createdSurface, createdSurface, createdContext)) {
+        OH_LOG_WARN(LOG_APP,
+                    "eglMakeCurrent failed for GLES %{public}d.0: 0x%{public}x",
+                    requestedMajorVersion, eglGetError());
+        eglDestroyContext(display_, createdContext);
+        eglDestroySurface(display_, createdSurface);
+        return false;
+    }
+
+    config_ = chosenConfig;
+    surface_ = createdSurface;
+    context_ = createdContext;
+    return true;
+}
+
 bool EglRenderer::InitEglResources(
     void* nativeWindow,
     int32_t width,
@@ -177,8 +240,8 @@ bool EglRenderer::InitEglResources(
             eglSwapInterval(display_, 1);
             initialized_.store(true, std::memory_order_release);
             OH_LOG_INFO(LOG_APP,
-                        "Reattached window surface to preserved EGLContext (%{public}dx%{public}d)",
-                        width, height);
+                        "Reattached window surface to preserved EGLContext (GLES %{public}d.0, %{public}dx%{public}d)",
+                        glesMajorVersion_.load(std::memory_order_relaxed), width, height);
             return true;
         }
         OH_LOG_WARN(LOG_APP,
@@ -201,58 +264,48 @@ bool EglRenderer::InitEglResources(
         return false;
     }
 
-    const EGLint configAttribs[] = {
-        EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
-        EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
-        EGL_RED_SIZE, 8,
-        EGL_GREEN_SIZE, 8,
-        EGL_BLUE_SIZE, 8,
-        EGL_ALPHA_SIZE, 8,
-        EGL_DEPTH_SIZE, 16,
-        EGL_NONE
-    };
-
-    EGLint numConfigs = 0;
-    if (!eglChooseConfig(display_, configAttribs, &config_, 1, &numConfigs) || numConfigs <= 0) {
-        OH_LOG_ERROR(LOG_APP, "eglChooseConfig failed: 0x%{public}x", eglGetError());
-        DestroyEglResources();
-        return false;
+    // Prefer OpenGL ES 3.0 for #version 300 es + world-layer FBO post-processing (MMPX / FSR 1.0).
+    // Automatically fall back to OpenGL ES 2.0 + Sharp-Bilinear if ES 3.0 is unavailable.
+    int32_t actualGlesMajor = 0;
+    if (TryCreateEglContext(eglWindow, surfaceAttribs, 3)) {
+        GLint driverMajor = 0;
+        // Clear any prior GL error before querying GL_MAJOR_VERSION.
+        while (glGetError() != GL_NO_ERROR) {}
+        glGetIntegerv(GL_MAJOR_VERSION, &driverMajor);
+        if (glGetError() == GL_NO_ERROR && driverMajor >= 3) {
+            actualGlesMajor = 3;
+        } else {
+            OH_LOG_WARN(LOG_APP,
+                        "EGL context created with version 3 request but driver reported GL_MAJOR_VERSION=%{public}d; treating as ES 2.0",
+                        driverMajor);
+            actualGlesMajor = 2;
+        }
+    } else {
+        OH_LOG_WARN(LOG_APP, "OpenGL ES 3.0 unavailable; falling back to OpenGL ES 2.0 + Sharp-Bilinear");
+        if (!TryCreateEglContext(eglWindow, surfaceAttribs, 2)) {
+            OH_LOG_ERROR(LOG_APP, "Failed to create both GLES 3.0 and GLES 2.0 EGL contexts");
+            DestroyEglResources();
+            return false;
+        }
+        actualGlesMajor = 2;
     }
 
-    surface_ = eglCreateWindowSurface(display_, config_, eglWindow, surfaceAttribs);
-    if (surface_ == EGL_NO_SURFACE) {
-        OH_LOG_ERROR(LOG_APP, "eglCreateWindowSurface failed: 0x%{public}x", eglGetError());
-        DestroyEglResources();
-        return false;
-    }
-
-    // Request ES 2.0 context (fully supported on GLES 2.0/3.0+ drivers and ideal for GLES 1.1 shim).
-    const EGLint contextAttribs[] = {
-        EGL_CONTEXT_CLIENT_VERSION, 2,
-        EGL_NONE
-    };
-    context_ = eglCreateContext(display_, config_, EGL_NO_CONTEXT, contextAttribs);
-    if (context_ == EGL_NO_CONTEXT) {
-        OH_LOG_ERROR(LOG_APP, "eglCreateContext failed: 0x%{public}x", eglGetError());
-        DestroyEglResources();
-        return false;
-    }
-
-    if (!eglMakeCurrent(display_, surface_, surface_, context_)) {
-        OH_LOG_ERROR(LOG_APP, "eglMakeCurrent failed: 0x%{public}x", eglGetError());
-        DestroyEglResources();
-        return false;
-    }
-
+    glesMajorVersion_.store(actualGlesMajor, std::memory_order_release);
     eglSwapInterval(display_, 1);
     initialized_.store(true, std::memory_order_release);
     if (outCreatedNewContext != nullptr) {
         *outCreatedNewContext = true;
     }
 
+    const char* glVersionStr = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    const char* glslVersionStr = reinterpret_cast<const char*>(glGetString(GL_SHADING_LANGUAGE_VERSION));
+    const char* glRendererStr = reinterpret_cast<const char*>(glGetString(GL_RENDERER));
     OH_LOG_INFO(LOG_APP,
-                "EGL render thread initialized %{public}d.%{public}d (surface %{public}dx%{public}d)",
-                majorVersion, minorVersion, width, height);
+                "EGL %{public}d.%{public}d initialized with OpenGL ES %{public}d.0 (surface %{public}dx%{public}d, GL_VERSION='%{public}s', GLSL='%{public}s', renderer='%{public}s')",
+                majorVersion, minorVersion, actualGlesMajor, width, height,
+                glVersionStr != nullptr ? glVersionStr : "unknown",
+                glslVersionStr != nullptr ? glslVersionStr : "unknown",
+                glRendererStr != nullptr ? glRendererStr : "unknown");
     return true;
 }
 
@@ -269,7 +322,16 @@ void EglRenderer::DestroyEglSurface() {
 
 void EglRenderer::DestroyEglResources() {
     initialized_.store(false, std::memory_order_release);
-    bridge::gles_shim::ResetGlesShimContext();
+    if (display_ != EGL_NO_DISPLAY && context_ != EGL_NO_CONTEXT && surface_ != EGL_NO_SURFACE) {
+        // Make context current briefly so gles_shim can explicitly glDelete* its shaders/FBOs/textures.
+        if (eglMakeCurrent(display_, surface_, surface_, context_)) {
+            bridge::gles_shim::DestroyGlesShimResources();
+        } else {
+            bridge::gles_shim::ResetGlesShimContext();
+        }
+    } else {
+        bridge::gles_shim::ResetGlesShimContext();
+    }
     if (display_ != EGL_NO_DISPLAY) {
         eglMakeCurrent(display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (context_ != EGL_NO_CONTEXT) {
@@ -284,6 +346,7 @@ void EglRenderer::DestroyEglResources() {
         display_ = EGL_NO_DISPLAY;
     }
     config_ = nullptr;
+    glesMajorVersion_.store(0, std::memory_order_release);
 }
 
 void EglRenderer::RenderLoop() {
@@ -305,7 +368,7 @@ void EglRenderer::RenderLoop() {
     }
 
     if (createdNewContext) {
-        bridge::gles_shim::InitializeGlesShim();
+        bridge::gles_shim::InitializeGlesShim(glesMajorVersion_.load(std::memory_order_acquire));
     }
     if (host != nullptr) {
         host->EnsureStartedOnRenderThread(initW, initH);

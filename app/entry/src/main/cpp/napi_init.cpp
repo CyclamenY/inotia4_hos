@@ -324,6 +324,54 @@ napi_value CreateNapiBool(napi_env env, bool value) {
     return result;
 }
 
+napi_value CreateNapiInt32(napi_env env, int32_t value) {
+    napi_value result = nullptr;
+    napi_create_int32(env, value, &result);
+    return result;
+}
+
+napi_value SetTextureFilterMode(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) {
+        return nullptr;
+    }
+    int32_t rawMode = 0;
+    if (napi_get_value_int32(env, args[0], &rawMode) != napi_ok) {
+        return nullptr;
+    }
+    const auto mode = inotia4::bridge::gles_shim::ClampTextureFilterMode(rawMode);
+    inotia4::bridge::gles_shim::SetTextureFilterMode(mode);
+    inotia4::bridge::gles_shim::MarkFrameDirty();
+    const auto effective = inotia4::bridge::gles_shim::GetEffectiveTextureFilterMode();
+    OH_LOG_INFO(LOG_APP,
+                "Texture filter changed: requested=%{public}s effective=%{public}s gles=%{public}d.0",
+                inotia4::bridge::gles_shim::TextureFilterModeName(mode),
+                inotia4::bridge::gles_shim::TextureFilterModeName(effective),
+                inotia4::bridge::gles_shim::GetActiveGlesMajorVersion());
+    return nullptr;
+}
+
+napi_value GetTextureFilterMode(napi_env env, napi_callback_info /*info*/) {
+    return CreateNapiInt32(
+        env, static_cast<int32_t>(inotia4::bridge::gles_shim::GetTextureFilterMode()));
+}
+
+napi_value GetEffectiveTextureFilterMode(napi_env env, napi_callback_info /*info*/) {
+    return CreateNapiInt32(
+        env, static_cast<int32_t>(inotia4::bridge::gles_shim::GetEffectiveTextureFilterMode()));
+}
+
+napi_value GetGlesMajorVersion(napi_env env, napi_callback_info /*info*/) {
+    int32_t major = inotia4::bridge::gles_shim::GetActiveGlesMajorVersion();
+    if (major == 0) {
+        std::lock_guard<std::mutex> lock(g_rendererMutex);
+        major = g_renderer.GlesMajorVersion();
+    }
+    return CreateNapiInt32(env, major);
+}
+
 napi_value SetSharpBilinearEnabled(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1]{};
@@ -473,6 +521,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getRuntimeStatus", nullptr, GetRuntimeStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSharpBilinearEnabled", nullptr, SetSharpBilinearEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"isSharpBilinearEnabled", nullptr, IsSharpBilinearEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setTextureFilterMode", nullptr, SetTextureFilterMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getTextureFilterMode", nullptr, GetTextureFilterMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getEffectiveTextureFilterMode", nullptr, GetEffectiveTextureFilterMode, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getGlesMajorVersion", nullptr, GetGlesMajorVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollTextInputRequest", nullptr, PollTextInputRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitTextInputResult", nullptr, SubmitTextInputResult, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSafeInsets", nullptr, SetSafeInsets, nullptr, nullptr, nullptr, napi_default, nullptr},

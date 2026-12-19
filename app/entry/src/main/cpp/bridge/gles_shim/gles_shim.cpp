@@ -1,6 +1,6 @@
 #include "bridge/gles_shim/gles_shim.h"
 
-#include <GLES2/gl2.h>
+#include <GLES3/gl3.h>
 #include <hilog/log.h>
 
 #include <array>
@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "bridge/gles_shim/gles_enums.h"
+#include "bridge/gles_shim/gles_post_process.h"
 #include "bridge/gles_shim/gles_state_machine.h"
 #include "bridge/gles_shim/gles_symbol_table.h"
 #include "core/fixed_point.h"
@@ -159,6 +160,129 @@ void main() {
 }
 )";
 
+// GLES 3.0 (#version 300 es) main shader: uses textureSize() directly on the GPU
+// while keeping GL_ALPHA (OH_Drawing font) textures on raw GL_LINEAR sampling.
+constexpr char kVertexShaderEs3Src[] = R"(#version 300 es
+in vec4 aPosition;
+in vec4 aColor;
+in vec2 aTexCoord;
+in vec2 aTexCoord1;
+uniform mat4 uMVP;
+uniform mat4 uTexMatrix;
+uniform mat4 uTexMatrix1;
+uniform float uPointSize;
+uniform int uUseColorArray;
+uniform vec4 uCurrentColor;
+out mediump vec4 vColor;
+out highp vec2 vTexCoord;
+out highp vec2 vTexCoord1;
+void main() {
+    gl_Position = uMVP * aPosition;
+    gl_PointSize = uPointSize;
+    vColor = (uUseColorArray != 0) ? aColor : uCurrentColor;
+    vTexCoord = (uTexMatrix * vec4(aTexCoord, 0.0, 1.0)).xy;
+    vTexCoord1 = (uTexMatrix1 * vec4(aTexCoord1, 0.0, 1.0)).xy;
+}
+)";
+
+constexpr char kFragmentShaderEs3Src[] = R"(#version 300 es
+precision highp float;
+precision highp int;
+uniform int uUseTexture;
+uniform int uTexIsAlpha;
+uniform sampler2D uTexture;
+uniform int uTexEnvMode;
+uniform int uSharpBilinearEnabled;
+uniform vec2 uTexSize;
+uniform vec2 uTexScale;
+uniform int uUseTexture1;
+uniform int uTex1IsAlpha;
+uniform sampler2D uTexture1;
+uniform int uTexEnvMode1;
+uniform vec2 uTex1Size;
+uniform vec2 uTex1Scale;
+uniform int uAlphaTestEnabled;
+uniform int uAlphaFunc;
+uniform float uAlphaRef;
+in mediump vec4 vColor;
+in highp vec2 vTexCoord;
+in highp vec2 vTexCoord1;
+out mediump vec4 fragColor;
+
+vec2 computeSharpBilinearUv(vec2 uv, vec2 texSize, vec2 scale) {
+    if (texSize.x <= 0.0 || texSize.y <= 0.0) {
+        return uv;
+    }
+    if (scale.x <= 1.0 && scale.y <= 1.0) {
+        return uv;
+    }
+    vec2 effScale = max(scale, vec2(1.0));
+    vec2 texel = uv * texSize;
+    vec2 texelFloored = floor(texel);
+    vec2 s = fract(texel);
+    vec2 regionRange = 0.5 - 0.5 / effScale;
+    vec2 centerDist = s - 0.5;
+    vec2 f = clamp(
+        (centerDist - clamp(centerDist, -regionRange, regionRange)) * effScale + 0.5,
+        0.0,
+        1.0);
+    return (texelFloored + f) / texSize;
+}
+
+vec2 resolveSampleUv(sampler2D texSampler, vec2 uv, int isAlpha, vec2 fallbackSize, vec2 scale) {
+    // Keep GL_ALPHA (OH_Drawing vector font) textures on raw GL_LINEAR sampling.
+    if (uSharpBilinearEnabled == 0 || isAlpha != 0) {
+        return uv;
+    }
+    vec2 hwSize = vec2(textureSize(texSampler, 0));
+    vec2 activeSize = (hwSize.x > 0.0 && hwSize.y > 0.0) ? hwSize : fallbackSize;
+    return computeSharpBilinearUv(uv, activeSize, scale);
+}
+
+vec4 applyTexEnv(vec4 prev, vec4 tex, int isAlpha, int mode) {
+    if (isAlpha != 0) {
+        // OpenGL ES 1.1 Table 3.18: GL_ALPHA textures preserve prev.rgb across texEnv modes.
+        return vec4(prev.rgb, (mode == 1) ? tex.a : (prev.a * tex.a));
+    }
+    if (mode == 1) {
+        return tex;
+    }
+    if (mode == 2) {
+        return vec4(clamp(prev.rgb + tex.rgb, 0.0, 1.0), prev.a * tex.a);
+    }
+    if (mode == 3) {
+        return vec4(mix(prev.rgb, tex.rgb, tex.a), prev.a);
+    }
+    return prev * tex;
+}
+
+void main() {
+    vec4 color = vColor;
+    if (uUseTexture != 0) {
+        vec2 uv0 = resolveSampleUv(uTexture, vTexCoord, uTexIsAlpha, uTexSize, uTexScale);
+        color = applyTexEnv(color, texture(uTexture, uv0), uTexIsAlpha, uTexEnvMode);
+    }
+    if (uUseTexture1 != 0) {
+        vec2 uv1 = resolveSampleUv(uTexture1, vTexCoord1, uTex1IsAlpha, uTex1Size, uTex1Scale);
+        color = applyTexEnv(color, texture(uTexture1, uv1), uTex1IsAlpha, uTexEnvMode1);
+    }
+    if (uAlphaTestEnabled != 0) {
+        bool pass = true;
+        if (uAlphaFunc == 0) pass = false;
+        else if (uAlphaFunc == 1) pass = (color.a < uAlphaRef);
+        else if (uAlphaFunc == 2) pass = (color.a == uAlphaRef);
+        else if (uAlphaFunc == 3) pass = (color.a <= uAlphaRef);
+        else if (uAlphaFunc == 4) pass = (color.a > uAlphaRef);
+        else if (uAlphaFunc == 5) pass = (color.a != uAlphaRef);
+        else if (uAlphaFunc == 6) pass = (color.a >= uAlphaRef);
+        if (!pass) {
+            discard;
+        }
+    }
+    fragColor = color;
+}
+)";
+
 struct ShaderCache {
     GLuint program = 0;
     GLint aPosition = -1;
@@ -193,8 +317,12 @@ struct ShaderCache {
 std::mutex g_shimMutex;
 GlesStateMachine g_state;
 ShaderCache g_shader;
+GlesPostProcessor g_postProcessor;
 std::atomic<bool> g_frameDirty{false};
-std::atomic<bool> g_sharpBilinearEnabled{true};
+std::atomic<int32_t> g_glesMajorVersion{0};
+std::atomic<bool> g_postProcessReady{false};
+std::atomic<int32_t> g_filterMode{static_cast<int32_t>(TextureFilterMode::kFsr)};
+bool g_shaderUsingEs3 = false;
 
 GLuint CompileShader(GLenum type, const char* source) {
     const GLuint shader = ::glCreateShader(type);
@@ -216,14 +344,9 @@ GLuint CompileShader(GLenum type, const char* source) {
     return shader;
 }
 
-bool EnsureShaderProgram() {
-    if (g_shader.program != 0 && ::glIsProgram(g_shader.program) == GL_TRUE) {
-        return true;
-    }
-    g_shader = ShaderCache{};
-
-    const GLuint vs = CompileShader(GL_VERTEX_SHADER, kVertexShaderSrc);
-    const GLuint fs = CompileShader(GL_FRAGMENT_SHADER, kFragmentShaderSrc);
+bool LinkMainShaderProgram(const char* vsSrc, const char* fsSrc, bool isEs3) {
+    const GLuint vs = CompileShader(GL_VERTEX_SHADER, vsSrc);
+    const GLuint fs = CompileShader(GL_FRAGMENT_SHADER, fsSrc);
     if (vs == 0 || fs == 0) {
         if (vs != 0) ::glDeleteShader(vs);
         if (fs != 0) ::glDeleteShader(fs);
@@ -251,7 +374,8 @@ bool EnsureShaderProgram() {
     if (linked == GL_FALSE) {
         char logBuf[512]{};
         ::glGetProgramInfoLog(prog, sizeof(logBuf), nullptr, logBuf);
-        OH_LOG_ERROR(LOG_APP, "Program link failed: %{public}s", logBuf);
+        OH_LOG_ERROR(LOG_APP, "Program link failed (es3=%{public}s): %{public}s",
+                     isEs3 ? "true" : "false", logBuf);
         ::glDeleteProgram(prog);
         return false;
     }
@@ -283,7 +407,28 @@ bool EnsureShaderProgram() {
     g_shader.uAlphaTestEnabled = ::glGetUniformLocation(prog, "uAlphaTestEnabled");
     g_shader.uAlphaFunc = ::glGetUniformLocation(prog, "uAlphaFunc");
     g_shader.uAlphaRef = ::glGetUniformLocation(prog, "uAlphaRef");
+    g_shaderUsingEs3 = isEs3;
     return true;
+}
+
+bool EnsureShaderProgram() {
+    if (g_shader.program != 0 && ::glIsProgram(g_shader.program) == GL_TRUE) {
+        return true;
+    }
+    const GLuint savedTestTex = g_shader.testTexture;
+    g_shader = ShaderCache{};
+    g_shader.testTexture = savedTestTex;
+
+    const int32_t glesMajor = g_glesMajorVersion.load(std::memory_order_acquire);
+    if (glesMajor >= 3) {
+        if (LinkMainShaderProgram(kVertexShaderEs3Src, kFragmentShaderEs3Src, true)) {
+            return true;
+        }
+        OH_LOG_WARN(LOG_APP,
+                    "ES 3.0 (#version 300 es) main shader failed; degrading to ES 2.0 (#version 100)");
+        g_glesMajorVersion.store(2, std::memory_order_release);
+    }
+    return LinkMainShaderProgram(kVertexShaderSrc, kFragmentShaderSrc, false);
 }
 
 int EncodeTexEnvMode(uint32_t mode) {
@@ -566,6 +711,28 @@ void ShimDisableClientState(GLenum array) {
     g_state.DisableClientState(array);
 }
 
+struct ScopedTex0Override {
+    GLint prevActiveTex = GL_TEXTURE0;
+    GLint prevTex0 = 0;
+    bool active = false;
+
+    void Bind(GLuint tex) {
+        ::glGetIntegerv(GL_ACTIVE_TEXTURE, &prevActiveTex);
+        ::glActiveTexture(GL_TEXTURE0);
+        ::glGetIntegerv(GL_TEXTURE_BINDING_2D, &prevTex0);
+        ::glBindTexture(GL_TEXTURE_2D, tex);
+        active = true;
+    }
+
+    ~ScopedTex0Override() {
+        if (active) {
+            ::glActiveTexture(GL_TEXTURE0);
+            ::glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prevTex0));
+            ::glActiveTexture(static_cast<GLenum>(prevActiveTex));
+        }
+    }
+};
+
 template <typename DrawFn>
 void ExecuteDrawCall(
     uint32_t drawMode,
@@ -590,14 +757,94 @@ void ExecuteDrawCall(
         return;
     }
 
-    const bool sharpEnabled = g_sharpBilinearEnabled.load(std::memory_order_relaxed);
+    const bool postReady = g_postProcessReady.load(std::memory_order_acquire);
+    const int32_t activeGlesMajor = g_glesMajorVersion.load(std::memory_order_acquire);
+    const TextureFilterMode effectiveMode = GetEffectiveTextureFilterMode();
+
+    if (activeGlesMajor >= 3 && postReady) {
+        g_postProcessor.TrimInactiveFbos(effectiveMode);
+    }
+
+    std::vector<float> posScratch;
+    std::vector<float> colScratch;
+    std::vector<float> texScratch;
+    std::vector<float> tex1Scratch;
+
+    // ES 3.0 world-layer offscreen FBO post-processing (MMPX / FSR 1.0).
+    // GL_ALPHA font textures, static UI atlases, small dynamic widgets, strips,
+    // minified draws, and multi-textured draws are strictly excluded.
+    GLuint mmpxOutputTex = 0;
+    if (activeGlesMajor >= 3 && postReady &&
+        (effectiveMode == TextureFilterMode::kMmpx || effectiveMode == TextureFilterMode::kFsr)) {
+        const WorldLayerDrawInfo worldInfo = EvaluateWorldLayerDraw(
+            snap, drawMode, vertexStart, vertexCount, indices, indexType, indexCount);
+        if (worldInfo.isWorldLayer) {
+            if (effectiveMode == TextureFilterMode::kFsr) {
+                const GLuint fsrTex = g_postProcessor.RunFsrPass(
+                    snap.boundTexture,
+                    snap,
+                    worldInfo,
+                    [&](GLint posLoc, GLint uvLoc) {
+                        ScopedAttribBindings easuBindings{posLoc, -1, uvLoc, -1};
+                        if (posLoc >= 0) {
+                            BindVertexAttrib(posLoc, snap.vertexArray, vertexStart, vertexCount, false, &posScratch);
+                            easuBindings.posBound = true;
+                        }
+                        if (uvLoc >= 0) {
+                            BindVertexAttrib(uvLoc, snap.texCoordArray, vertexStart, vertexCount, false, &texScratch);
+                            easuBindings.texBound = true;
+                        }
+                        drawFn();
+                    });
+                if (fsrTex != 0) {
+                    ScopedTex0Override texGuard;
+                    texGuard.Bind(fsrTex);
+                    g_postProcessor.ApplyFsrPresentUniforms(
+                        snap,
+                        worldInfo,
+                        fsrTex,
+                        EncodeTexEnvMode(snap.texEnvMode),
+                        EncodeTexEnvMode(snap.texEnvMode1),
+                        EncodeAlphaFunc(snap.alphaFunc));
+                    const GLint posLoc = g_postProcessor.FsrPresentPosLoc();
+                    const GLint colLoc = g_postProcessor.FsrPresentColorLoc();
+                    ScopedAttribBindings presentBindings{posLoc, colLoc, -1, -1};
+                    if (posLoc >= 0) {
+                        BindVertexAttrib(posLoc, snap.vertexArray, vertexStart, vertexCount, false, &posScratch);
+                        presentBindings.posBound = true;
+                    }
+                    if (snap.useColorArray && colLoc >= 0) {
+                        BindVertexAttrib(colLoc, snap.colorArray, vertexStart, vertexCount, true, &colScratch);
+                        presentBindings.colBound = true;
+                    }
+                    drawFn();
+                    MarkFrameDirty();
+                    return;
+                }
+            } else if (effectiveMode == TextureFilterMode::kMmpx) {
+                mmpxOutputTex = g_postProcessor.RunMmpxPass(
+                    snap.boundTexture,
+                    snap.textureMeta.width,
+                    snap.textureMeta.height,
+                    worldInfo);
+            }
+        }
+    }
+
+    const bool sharpEnabled = (effectiveMode != TextureFilterMode::kLinear);
     TextureScale scale0{};
     TextureScale scale1{};
     if (sharpEnabled) {
         if (snap.useTexture && !snap.textureIsAlpha &&
             snap.textureMeta.width > 0 && snap.textureMeta.height > 0) {
-            scale0 = ClampSharpBilinearScale(ComputeDrawTextureScale(
-                snap, 0, drawMode, vertexStart, vertexCount, indices, indexType, indexCount));
+            scale0 = ComputeDrawTextureScale(
+                snap, 0, drawMode, vertexStart, vertexCount, indices, indexType, indexCount);
+            if (mmpxOutputTex != 0) {
+                // MMPX already doubled the texture resolution (2*texW x 2*texH).
+                scale0.x *= 0.5f;
+                scale0.y *= 0.5f;
+            }
+            scale0 = ClampSharpBilinearScale(scale0);
         }
         if (snap.useTexture1 && !snap.texture1IsAlpha &&
             snap.texture1Meta.width > 0 && snap.texture1Meta.height > 0) {
@@ -606,12 +853,15 @@ void ExecuteDrawCall(
         }
     }
 
+    ScopedTex0Override mmpxTexGuard;
+    if (mmpxOutputTex != 0) {
+        mmpxTexGuard.Bind(mmpxOutputTex);
+        snap.textureMeta.width *= 2;
+        snap.textureMeta.height *= 2;
+    }
+
     ApplyDrawUniforms(snap, sharpEnabled, scale0, scale1);
 
-    std::vector<float> posScratch;
-    std::vector<float> colScratch;
-    std::vector<float> texScratch;
-    std::vector<float> tex1Scratch;
     ScopedAttribBindings bindings{
         g_shader.aPosition, g_shader.aColor, g_shader.aTexCoord, g_shader.aTexCoord1};
 
@@ -1006,24 +1256,67 @@ void RegisterGlesShimSymbols(loader::SymbolRouter& router) {
     }
 }
 
-bool InitializeGlesShim() {
+bool InitializeGlesShim(int32_t glesMajorVersion) {
     g_frameDirty.store(false, std::memory_order_release);
+    const int32_t normalizedMajor = (glesMajorVersion >= 3) ? 3 : 2;
+    g_glesMajorVersion.store(normalizedMajor, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_shimMutex);
     g_state = GlesStateMachine{};
     if (!EnsureShaderProgram()) {
         OH_LOG_ERROR(LOG_APP, "InitializeGlesShim failed to compile/link shader program");
         return false;
     }
-    OH_LOG_INFO(LOG_APP, "GLES 1.1 -> 2.0 shim initialized (program=%{public}u)", g_shader.program);
+    bool postReady = false;
+    if (g_shaderUsingEs3 && g_glesMajorVersion.load(std::memory_order_acquire) >= 3) {
+        postReady = g_postProcessor.Initialize();
+        if (!postReady) {
+            OH_LOG_WARN(LOG_APP,
+                        "ES 3.0 post-processing init failed; MMPX/FSR will fall back to Sharp-Bilinear");
+        }
+    } else {
+        g_postProcessor.ResetHandles();
+    }
+    g_postProcessReady.store(postReady, std::memory_order_release);
+    OH_LOG_INFO(LOG_APP,
+                "GLES 1.1 -> %{public}d.0 shim initialized (program=%{public}u, glsl=%{public}s, postProcess=%{public}s)",
+                g_glesMajorVersion.load(std::memory_order_acquire),
+                g_shader.program,
+                g_shaderUsingEs3 ? "300 es" : "100",
+                postReady ? "READY" : "OFF");
     return true;
+}
+
+void DestroyGlesShimResources() {
+    g_frameDirty.store(false, std::memory_order_release);
+    g_postProcessReady.store(false, std::memory_order_release);
+    g_glesMajorVersion.store(0, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_postProcessor.DestroyResources();
+    if (g_shader.program != 0) {
+        ::glDeleteProgram(g_shader.program);
+    }
+    if (g_shader.testTexture != 0) {
+        ::glDeleteTextures(1, &g_shader.testTexture);
+    }
+    g_shader = ShaderCache{};
+    g_shaderUsingEs3 = false;
+    g_state = GlesStateMachine{};
 }
 
 void ResetGlesShimContext() {
     // Only zero out handles; EGLContext may already be destroyed/unbound.
     g_frameDirty.store(false, std::memory_order_release);
-    g_shader = ShaderCache{};
+    g_postProcessReady.store(false, std::memory_order_release);
+    g_glesMajorVersion.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_shimMutex);
+    g_postProcessor.ResetHandles();
+    g_shader = ShaderCache{};
+    g_shaderUsingEs3 = false;
     g_state = GlesStateMachine{};
+}
+
+int32_t GetActiveGlesMajorVersion() {
+    return g_glesMajorVersion.load(std::memory_order_acquire);
 }
 
 void MarkFrameDirty() {
@@ -1034,12 +1327,28 @@ bool ConsumeFrameDirty() {
     return g_frameDirty.exchange(false, std::memory_order_acq_rel);
 }
 
+void SetTextureFilterMode(TextureFilterMode mode) {
+    const TextureFilterMode clamped = ClampTextureFilterMode(static_cast<int32_t>(mode));
+    g_filterMode.store(static_cast<int32_t>(clamped), std::memory_order_release);
+}
+
+TextureFilterMode GetTextureFilterMode() {
+    return ClampTextureFilterMode(g_filterMode.load(std::memory_order_acquire));
+}
+
+TextureFilterMode GetEffectiveTextureFilterMode() {
+    const int32_t major = g_glesMajorVersion.load(std::memory_order_acquire);
+    const bool postReady = g_postProcessReady.load(std::memory_order_acquire);
+    const int32_t effectiveMajor = (major >= 3 && postReady) ? 3 : 2;
+    return ResolveEffectiveFilterMode(GetTextureFilterMode(), effectiveMajor);
+}
+
 void SetSharpBilinearEnabled(bool enabled) {
-    g_sharpBilinearEnabled.store(enabled, std::memory_order_release);
+    SetTextureFilterMode(enabled ? TextureFilterMode::kSharpBilinear : TextureFilterMode::kLinear);
 }
 
 bool IsSharpBilinearEnabled() {
-    return g_sharpBilinearEnabled.load(std::memory_order_acquire);
+    return GetTextureFilterMode() != TextureFilterMode::kLinear;
 }
 
 void DrawShimTestPrimitive(int32_t viewportWidth, int32_t viewportHeight) {

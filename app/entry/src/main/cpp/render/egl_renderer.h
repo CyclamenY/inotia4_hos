@@ -44,10 +44,15 @@ public:
     void Shutdown();
 
     bool IsInitialized() const { return initialized_.load(std::memory_order_acquire); }
+    int32_t GlesMajorVersion() const { return glesMajorVersion_.load(std::memory_order_acquire); }
     int32_t Width() const;
     int32_t Height() const;
 
 private:
+    bool TryCreateEglContext(
+        EGLNativeWindowType eglWindow,
+        const EGLint* surfaceAttribs,
+        int32_t requestedMajorVersion);
     bool InitEglResources(
         void* nativeWindow,
         int32_t width,
@@ -87,6 +92,7 @@ private:
     bool pendingResume_ = false;
     bool pendingGameStart_ = false;
     std::atomic<bool> initialized_{false};
+    std::atomic<int32_t> glesMajorVersion_{0};
 };
 
 } // namespace inotia4::render

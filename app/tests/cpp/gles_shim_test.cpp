@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <unordered_set>
 
 #include "bridge/gles_shim/gles_enums.h"
@@ -778,6 +779,207 @@ TEST(GlesStateMachineTest, HandlesVertexStartStrideFanIndexTypesAndClipWFailure)
     s = ComputeDrawTextureScale(snap, 0, gl_const::kTriangles, 0, 6);
     EXPECT_NEAR(s.x, 10.0f, 1e-3f);
     EXPECT_NEAR(s.y, 4.0f, 1e-3f);
+}
+
+TEST(GlesFilterPolicyTest, MapsFilterModesAndFallsBackOnEs2) {
+    EXPECT_TRUE(IsValidTextureFilterMode(static_cast<int32_t>(TextureFilterMode::kLinear)));
+    EXPECT_TRUE(IsValidTextureFilterMode(static_cast<int32_t>(TextureFilterMode::kSharpBilinear)));
+    EXPECT_TRUE(IsValidTextureFilterMode(static_cast<int32_t>(TextureFilterMode::kMmpx)));
+    EXPECT_TRUE(IsValidTextureFilterMode(static_cast<int32_t>(TextureFilterMode::kFsr)));
+    EXPECT_FALSE(IsValidTextureFilterMode(-1));
+    EXPECT_FALSE(IsValidTextureFilterMode(4));
+
+    EXPECT_EQ(ClampTextureFilterMode(-5), TextureFilterMode::kSharpBilinear);
+    EXPECT_EQ(ClampTextureFilterMode(99), TextureFilterMode::kSharpBilinear);
+    EXPECT_EQ(ClampTextureFilterMode(2), TextureFilterMode::kMmpx);
+    EXPECT_EQ(ClampTextureFilterMode(3), TextureFilterMode::kFsr);
+
+    // ES 3.0 preserves all four requested filter modes.
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kLinear, 3), TextureFilterMode::kLinear);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kSharpBilinear, 3), TextureFilterMode::kSharpBilinear);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kMmpx, 3), TextureFilterMode::kMmpx);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kFsr, 3), TextureFilterMode::kFsr);
+
+    // ES 2.0 (or uninitialized <= 2) safely falls back MMPX / FSR 1.0 to Sharp-Bilinear.
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kLinear, 2), TextureFilterMode::kLinear);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kSharpBilinear, 2), TextureFilterMode::kSharpBilinear);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kMmpx, 2), TextureFilterMode::kSharpBilinear);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kFsr, 2), TextureFilterMode::kSharpBilinear);
+    EXPECT_EQ(ResolveEffectiveFilterMode(TextureFilterMode::kFsr, 0), TextureFilterMode::kSharpBilinear);
+
+    EXPECT_STREQ(TextureFilterModeName(TextureFilterMode::kLinear), "GL_LINEAR");
+    EXPECT_STREQ(TextureFilterModeName(TextureFilterMode::kSharpBilinear), "Sharp-Bilinear");
+    EXPECT_STREQ(TextureFilterModeName(TextureFilterMode::kMmpx), "MMPX");
+    EXPECT_STREQ(TextureFilterModeName(TextureFilterMode::kFsr), "FSR 1.0");
+}
+
+TEST(GlesFilterPolicyTest, ClassifiesWorldLayerDynamicallyWithoutFixedSizes) {
+    auto setupQuadState = [](
+        GlesStateMachine* state,
+        int32_t vpW,
+        int32_t vpH,
+        int32_t texW,
+        int32_t texH,
+        uint32_t format,
+        uint32_t subImageUpdates,
+        const float* pos8,
+        const float* uv8) {
+        *state = GlesStateMachine{};
+        state->Viewport(0, 0, vpW, vpH);
+        state->MatrixMode(gl_const::kProjection);
+        state->LoadIdentity();
+        state->Orthox(0, FloatToFixed(static_cast<float>(vpW)), FloatToFixed(static_cast<float>(vpH)), 0,
+                      FloatToFixed(-1.0f), FloatToFixed(1.0f));
+        state->MatrixMode(gl_const::kModelview);
+        state->LoadIdentity();
+        state->ActiveTexture(gl_const::kTexture0);
+        state->SetCapability(gl_const::kTexture2D, true);
+        state->BindTexture(gl_const::kTexture2D, 7);
+        state->TexImage2D(gl_const::kTexture2D, 0, static_cast<int32_t>(format), texW, texH, format);
+        for (uint32_t i = 0; i < subImageUpdates; ++i) {
+            state->TexSubImage2D(gl_const::kTexture2D, 0);
+        }
+        state->EnableClientState(gl_const::kVertexArray);
+        state->ClientActiveTexture(gl_const::kTexture0);
+        state->EnableClientState(gl_const::kTextureCoordArray);
+        state->VertexPointer(2, gl_const::kFloat, 0, pos8);
+        state->TexCoordPointer(2, gl_const::kFloat, 0, uv8);
+    };
+
+    GlesStateMachine state;
+    const float fullVpPos[8] = {0, 0, 2400, 0, 0, 1080, 2400, 1080};
+    const float subUv[8] = {0.0f, 0.0f, 0.75f, 0.0f, 0.0f, 0.625f, 0.75f, 0.625f};
+
+    // 1. Dynamic non-alpha fullscreen world layer with arbitrary non-512x512 dimensions -> ACCEPTED.
+    setupQuadState(&state, 2400, 1080, 640, 400, gl_const::kRgba, kWorldLayerMinSubImageUpdates,
+                   fullVpPos, subUv);
+    WorldLayerDrawInfo info = EvaluateWorldLayerDraw(
+        state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_TRUE(info.isWorldLayer);
+    EXPECT_NEAR(info.coverWidth, 1.0f, 1e-4f);
+    EXPECT_NEAR(info.coverHeight, 1.0f, 1e-4f);
+    EXPECT_NEAR(info.uvMaxX, 0.75f, 1e-4f);
+    EXPECT_NEAR(info.uvMaxY, 0.625f, 1e-4f);
+    EXPECT_EQ(info.clipMinX, 0);
+    EXPECT_EQ(info.clipMinY, 0);
+    EXPECT_EQ(info.clipMaxX, 2399);
+    EXPECT_EQ(info.clipMaxY, 1079);
+
+    // 2. Letterboxed / pillarboxed world layer on ultrawide viewport (arbitrary 70% width x 100% height) -> ACCEPTED.
+    const float pillarPos[8] = {360, 0, 2040, 0, 360, 1080, 2040, 1080};
+    setupQuadState(&state, 2400, 1080, 377, 233, gl_const::kRgb, 12, pillarPos, subUv);
+    info = EvaluateWorldLayerDraw(state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_TRUE(info.isWorldLayer);
+    EXPECT_NEAR(info.coverWidth, 0.7f, 1e-3f);
+    EXPECT_NEAR(info.coverHeight, 1.0f, 1e-3f);
+    EXPECT_NEAR(info.coverArea, 0.7f, 1e-3f);
+    EXPECT_EQ(info.clipMinX, 360);
+    EXPECT_EQ(info.clipMaxX, 2039);
+
+    // 3. GL_ALPHA vector font texture (even dynamic + fullscreen) -> NEVER enters MMPX/FSR.
+    setupQuadState(&state, 2400, 1080, 512, 256, gl_const::kAlpha, 100, fullVpPos, subUv);
+    info = EvaluateWorldLayerDraw(state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_FALSE(info.isWorldLayer);
+
+    // 4. Static UI atlas (subImageUpdateCount == 0, fullscreen) -> REJECTED.
+    setupQuadState(&state, 2400, 1080, 1024, 1024, gl_const::kRgba, 0, fullVpPos, subUv);
+    info = EvaluateWorldLayerDraw(state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_FALSE(info.isWorldLayer);
+
+    // 5. High-frequency dynamic small widget / minimap -> REJECTED.
+    const float smallPos[8] = {0, 0, 320, 0, 0, 240, 320, 240};
+    setupQuadState(&state, 2400, 1080, 160, 120, gl_const::kRgba, 50, smallPos, subUv);
+    info = EvaluateWorldLayerDraw(state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_FALSE(info.isWorldLayer);
+
+    // 6. Full-width thin banner/strip (100% width x 10% height) -> REJECTED.
+    const float stripPos[8] = {0, 0, 2400, 0, 0, 108, 2400, 108};
+    setupQuadState(&state, 2400, 1080, 320, 32, gl_const::kRgba, 50, stripPos, subUv);
+    info = EvaluateWorldLayerDraw(state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_FALSE(info.isWorldLayer);
+
+    // 7. Minified dynamic fullscreen texture (tex > viewport) -> REJECTED.
+    const float smallVpPos[8] = {0, 0, 400, 0, 0, 300, 400, 300};
+    const float fullUv[8] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f};
+    setupQuadState(&state, 400, 300, 1200, 900, gl_const::kRgba, 20, smallVpPos, fullUv);
+    info = EvaluateWorldLayerDraw(state.BuildDrawState(), gl_const::kTriangleStrip, 0, 4);
+    EXPECT_FALSE(info.isWorldLayer);
+
+    // 8. Indexed 6-index quad draw with multi-texture unit 1 disabled -> ACCEPTED;
+    //    enabling unit 1 with a uniform 1x1 non-alpha tint texture -> ACCEPTED (preserved in composite);
+    //    enabling unit 1 with a real secondary texture (> 1x1) or GL_ALPHA -> REJECTED.
+    const std::array<uint16_t, 6> quadIndices = {0, 1, 2, 2, 1, 3};
+    setupQuadState(&state, 2400, 1080, 640, 400, gl_const::kRgba, 10, fullVpPos, subUv);
+    info = EvaluateWorldLayerDraw(
+        state.BuildDrawState(), gl_const::kTriangles, 0, 4,
+        quadIndices.data(), gl_const::kUnsignedShort, 6);
+    EXPECT_TRUE(info.isWorldLayer);
+
+    state.ActiveTexture(gl_const::kTexture1);
+    state.SetCapability(gl_const::kTexture2D, true);
+    state.BindTexture(gl_const::kTexture2D, 9);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 1, 1, gl_const::kRgba);
+    state.ClientActiveTexture(gl_const::kTexture1);
+    state.EnableClientState(gl_const::kTextureCoordArray);
+    state.TexCoordPointer(2, gl_const::kFloat, 0, subUv);
+    info = EvaluateWorldLayerDraw(
+        state.BuildDrawState(), gl_const::kTriangles, 0, 4,
+        quadIndices.data(), gl_const::kUnsignedShort, 6);
+    EXPECT_TRUE(info.isWorldLayer);
+
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kAlpha, 1, 1, gl_const::kAlpha);
+    info = EvaluateWorldLayerDraw(
+        state.BuildDrawState(), gl_const::kTriangles, 0, 4,
+        quadIndices.data(), gl_const::kUnsignedShort, 6);
+    EXPECT_FALSE(info.isWorldLayer);
+
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 256, 256, gl_const::kRgba);
+    info = EvaluateWorldLayerDraw(
+        state.BuildDrawState(), gl_const::kTriangles, 0, 4,
+        quadIndices.data(), gl_const::kUnsignedShort, 6);
+    EXPECT_FALSE(info.isWorldLayer);
+}
+
+TEST(GlesFilterPolicyTest, ComputesDynamicFboSizesAndRebuildGuards) {
+    // 2x MMPX tracks arbitrary source texture dimensions dynamically.
+    const FboDimensions mmpx1 = ComputeMmpxFboSize(320, 240);
+    EXPECT_TRUE(mmpx1.IsValid());
+    EXPECT_EQ(mmpx1.width, 640);
+    EXPECT_EQ(mmpx1.height, 480);
+
+    const FboDimensions mmpx2 = ComputeMmpxFboSize(640, 360, 4096);
+    EXPECT_TRUE(mmpx2.IsValid());
+    EXPECT_EQ(mmpx2.width, 1280);
+    EXPECT_EQ(mmpx2.height, 720);
+
+    // Invalid, overflow, or over-limit MMPX sizes safely return {0, 0}.
+    EXPECT_FALSE(ComputeMmpxFboSize(0, 240).IsValid());
+    EXPECT_FALSE(ComputeMmpxFboSize(320, -1).IsValid());
+    EXPECT_FALSE(ComputeMmpxFboSize(std::numeric_limits<int32_t>::max(), 64).IsValid());
+    EXPECT_FALSE(ComputeMmpxFboSize(2048, 2048, 2048).IsValid());
+
+    // FSR follows arbitrary viewport dimensions (foldable/tablet/phone/freeform window).
+    const FboDimensions fsrPhone = ComputeFsrFboSize(2848, 1320, 8192);
+    EXPECT_TRUE(fsrPhone.IsValid());
+    EXPECT_EQ(fsrPhone.width, 2848);
+    EXPECT_EQ(fsrPhone.height, 1320);
+
+    const FboDimensions fsrSquare = ComputeFsrFboSize(1800, 1800, 8192);
+    EXPECT_TRUE(fsrSquare.IsValid());
+    EXPECT_EQ(fsrSquare.width, 1800);
+    EXPECT_EQ(fsrSquare.height, 1800);
+
+    EXPECT_FALSE(ComputeFsrFboSize(0, 1080).IsValid());
+    EXPECT_FALSE(ComputeFsrFboSize(1920, -10).IsValid());
+    EXPECT_FALSE(ComputeFsrFboSize(8192, 4096, 4096).IsValid());
+
+    // Rebuild decision: unchanged size does NOT rebuild; changed valid size DOES; invalid does NOT.
+    EXPECT_FALSE(NeedsFboRebuild(mmpx1, mmpx1));
+    EXPECT_TRUE(NeedsFboRebuild(FboDimensions{}, mmpx1));
+    EXPECT_TRUE(NeedsFboRebuild(mmpx1, mmpx2));
+    EXPECT_TRUE(NeedsFboRebuild(fsrPhone, fsrSquare));
+    EXPECT_FALSE(NeedsFboRebuild(fsrPhone, FboDimensions{}));
+    EXPECT_FALSE(NeedsFboRebuild(FboDimensions{}, FboDimensions{}));
 }
 
 } // namespace

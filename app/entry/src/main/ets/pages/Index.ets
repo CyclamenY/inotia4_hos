@@ -25,6 +25,26 @@ const SURFACE_ID: string = 'inotia4_surface';
 const INPUT_POLL_INTERVAL_MS: number = 120;
 const UNLIMITED_INPUT_MAX_LEN: number = 1024;
 const DEBUG_HUD_ENABLED: boolean = BuildProfile.DEBUG;
+const FILTER_LINEAR: number = 0;
+const FILTER_SHARP_BILINEAR: number = 1;
+const FILTER_MMPX: number = 2;
+const FILTER_FSR: number = 3;
+
+function textureFilterLabel(mode: number): string {
+  if (mode === FILTER_LINEAR) {
+    return 'GL_LINEAR';
+  }
+  if (mode === FILTER_SHARP_BILINEAR) {
+    return 'Sharp-Bilinear';
+  }
+  if (mode === FILTER_MMPX) {
+    return 'MMPX';
+  }
+  if (mode === FILTER_FSR) {
+    return 'FSR 1.0';
+  }
+  return 'Unknown';
+}
 
 interface NativeTextInputPrompt {
   active: boolean;
@@ -59,7 +79,11 @@ struct Index {
   @State nativeVersion: string = inotia4Shell.getShellVersion();
   @State probeResult: string = 'Sandbox runtime auto-starts when libgame.so is present';
   @State showHud: boolean = false;
-  @State sharpBilinearEnabled: boolean = inotia4Shell.isSharpBilinearEnabled();
+  @State glesMajorVersion: number = inotia4Shell.getGlesMajorVersion();
+  @State filterMode: number = inotia4Shell.getTextureFilterMode();
+  @State effectiveFilterMode: number = inotia4Shell.getEffectiveTextureFilterMode();
+  @State glesStatusText: string = 'GLES: init';
+  @State filterStatusText: string = 'Filter: FSR 1.0';
   @State showDisclaimer: boolean = true;
   @State showInputModal: boolean = false;
   @State inputRequestId: number = 0;
@@ -82,6 +106,7 @@ struct Index {
   private exitTerminating: boolean = false;
 
   aboutToAppear(): void {
+    this.syncFilterHudState();
     this.disclaimerTimerId = setTimeout(() => {
       this.dismissDisclaimer();
     }, DISCLAIMER_DURATION_MS);
@@ -167,17 +192,44 @@ struct Index {
     }
   }
 
-  private refreshRuntimeStatus(): void {
-    this.runtimeStatus = inotia4Shell.getRuntimeStatus();
-    this.sharpBilinearEnabled = inotia4Shell.isSharpBilinearEnabled();
+  private syncFilterHudState(): void {
+    this.glesMajorVersion = inotia4Shell.getGlesMajorVersion();
+    this.filterMode = inotia4Shell.getTextureFilterMode();
+    this.effectiveFilterMode = inotia4Shell.getEffectiveTextureFilterMode();
+    if (this.glesMajorVersion >= 3) {
+      this.glesStatusText = 'GLES: ES 3.0';
+    } else if (this.glesMajorVersion === 2) {
+      this.glesStatusText = 'GLES: ES 2.0 (fallback)';
+    } else {
+      this.glesStatusText = 'GLES: pending';
+    }
+    const reqLabel: string = textureFilterLabel(this.filterMode);
+    const effLabel: string = textureFilterLabel(this.effectiveFilterMode);
+    if (this.filterMode !== this.effectiveFilterMode) {
+      this.filterStatusText = `Filter: ${reqLabel} -> ${effLabel}`;
+    } else {
+      this.filterStatusText = `Filter: ${effLabel}`;
+    }
   }
 
-  private toggleSharpBilinear(): void {
-    const nextEnabled: boolean = !this.sharpBilinearEnabled;
-    inotia4Shell.setSharpBilinearEnabled(nextEnabled);
-    this.sharpBilinearEnabled = inotia4Shell.isSharpBilinearEnabled();
-    hilog.info(HILOG_DOMAIN, HILOG_TAG, 'Sharp-Bilinear toggled enabled=%{public}s',
-      this.sharpBilinearEnabled ? 'true' : 'false');
+  private refreshRuntimeStatus(): void {
+    this.runtimeStatus = inotia4Shell.getRuntimeStatus();
+    this.syncFilterHudState();
+  }
+
+  private selectFilterMode(mode: number): void {
+    inotia4Shell.setTextureFilterMode(mode);
+    this.syncFilterHudState();
+    hilog.info(HILOG_DOMAIN, HILOG_TAG,
+      'Texture filter set: requested=%{public}s effective=%{public}s gles=%{public}d.0',
+      textureFilterLabel(this.filterMode),
+      textureFilterLabel(this.effectiveFilterMode),
+      this.glesMajorVersion);
+  }
+
+  private cycleFilterMode(): void {
+    const nextMode: number = (this.filterMode + 1) % 4;
+    this.selectFilterMode(nextMode);
   }
 
   private pollTextInputPrompt(): void {
@@ -343,14 +395,81 @@ struct Index {
             Text(this.probeResult)
               .fontSize(11)
               .fontColor('#A6F4C5')
-            if (this.sharpBilinearEnabled) {
-              Text('Filter: Sharp-Bilinear')
-                .fontSize(12)
-                .fontColor('#A6F4C5')
-            } else {
-              Text('Filter: GL_LINEAR')
-                .fontSize(12)
-                .fontColor('#D0D5DD')
+            Text(this.glesStatusText)
+              .fontSize(12)
+              .fontColor('#7FDBFF')
+            Text(this.filterStatusText)
+              .fontSize(12)
+              .fontColor('#A6F4C5')
+            Row({ space: 6 }) {
+              if (this.filterMode === FILTER_LINEAR) {
+                Button('Linear')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_LINEAR);
+                  })
+              } else {
+                Button('Linear')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_LINEAR);
+                  })
+              }
+              if (this.filterMode === FILTER_SHARP_BILINEAR) {
+                Button('Sharp')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_SHARP_BILINEAR);
+                  })
+              } else {
+                Button('Sharp')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_SHARP_BILINEAR);
+                  })
+              }
+              if (this.filterMode === FILTER_MMPX) {
+                Button('MMPX')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_MMPX);
+                  })
+              } else {
+                Button('MMPX')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_MMPX);
+                  })
+              }
+              if (this.filterMode === FILTER_FSR) {
+                Button('FSR 1.0')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_FSR);
+                  })
+              } else {
+                Button('FSR 1.0')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectFilterMode(FILTER_FSR);
+                  })
+              }
             }
             Row({ space: 8 }) {
               Button('Refresh')
@@ -367,23 +486,13 @@ struct Index {
                 })
             }
             Row({ space: 8 }) {
-              if (this.sharpBilinearEnabled) {
-                Button('Sharp: ON')
-                  .fontSize(12)
-                  .height(30)
-                  .backgroundColor('#1570EF')
-                  .onClick(() => {
-                    this.toggleSharpBilinear();
-                  })
-              } else {
-                Button('Sharp: OFF')
-                  .fontSize(12)
-                  .height(30)
-                  .backgroundColor('#344054')
-                  .onClick(() => {
-                    this.toggleSharpBilinear();
-                  })
-              }
+              Button('Next Filter')
+                .fontSize(12)
+                .height(30)
+                .backgroundColor('#175CD3')
+                .onClick(() => {
+                  this.cycleFilterMode();
+                })
               Button('Hide HUD')
                 .fontSize(12)
                 .height(30)

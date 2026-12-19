@@ -108,6 +108,88 @@ inline constexpr TextureScale ClampSharpBilinearScale(TextureScale scale) {
     };
 }
 
+// Runtime texture filtering / post-processing modes.
+enum class TextureFilterMode : int32_t {
+    kLinear = 0,        // Raw GL_LINEAR sampling
+    kSharpBilinear = 1, // Sharp-Bilinear magnification shader (#2)
+    kMmpx = 2,          // 2x MMPX offscreen FBO post-process (ES 3.0 only)
+    kFsr = 3,           // AMD FSR 1.0 (EASU + RCAS) offscreen FBO (ES 3.0 only)
+};
+
+bool IsValidTextureFilterMode(int32_t rawMode);
+TextureFilterMode ClampTextureFilterMode(int32_t rawMode);
+TextureFilterMode ResolveEffectiveFilterMode(TextureFilterMode requested, int32_t glesMajorVersion);
+const char* TextureFilterModeName(TextureFilterMode mode);
+
+// Offscreen FBO dimensions and dynamic rebuild helpers (zero GL dependencies).
+struct FboDimensions {
+    int32_t width = 0;
+    int32_t height = 0;
+
+    bool IsValid() const { return width > 0 && height > 0; }
+    bool operator==(const FboDimensions& other) const {
+        return width == other.width && height == other.height;
+    }
+    bool operator!=(const FboDimensions& other) const {
+        return !(*this == other);
+    }
+};
+
+// Computes 2x MMPX FBO dimensions from source texture size.
+// Returns {0, 0} on non-positive sizes, int32 overflow, or exceeding maxTextureSize (> 0).
+FboDimensions ComputeMmpxFboSize(
+    int32_t srcTexWidth,
+    int32_t srcTexHeight,
+    int32_t maxTextureSize = 0);
+
+// Computes FSR 1.0 FBO dimensions following current viewport size.
+// Returns {0, 0} on non-positive sizes or exceeding maxTextureSize (> 0).
+FboDimensions ComputeFsrFboSize(
+    int32_t viewportWidth,
+    int32_t viewportHeight,
+    int32_t maxTextureSize = 0);
+
+// Returns true when `desired` is valid and differs from `current`.
+bool NeedsFboRebuild(const FboDimensions& current, const FboDimensions& desired);
+
+// Behavioral classification thresholds for world software-framebuffer layer detection.
+// Intentionally free of any fixed resolution, aspect ratio, or 512x512/480x320 assumptions.
+constexpr uint32_t kWorldLayerMinSubImageUpdates = 4;
+constexpr float kWorldLayerMinMajorCoverage = 0.80f;
+constexpr float kWorldLayerMinMinorCoverage = 0.45f;
+constexpr float kWorldLayerMinAreaCoverage = 0.45f;
+
+struct WorldLayerDrawInfo {
+    bool isWorldLayer = false;
+    float coverWidth = 0.0f;
+    float coverHeight = 0.0f;
+    float coverArea = 0.0f;
+    // Active drawn UV bounds (after texture matrix transform).
+    float uvMinX = 0.0f;
+    float uvMinY = 0.0f;
+    float uvMaxX = 0.0f;
+    float uvMaxY = 0.0f;
+    // Screen-pixel bounding box in OpenGL bottom-up viewport coordinates [0, vpW-1] x [0, vpH-1].
+    int32_t clipMinX = 0;
+    int32_t clipMinY = 0;
+    int32_t clipMaxX = 0;
+    int32_t clipMaxY = 0;
+};
+
+// Classifies whether a draw call represents a magnified, dynamically updated,
+// non-GL_ALPHA world software-framebuffer layer that covers most of the viewport.
+// GL_ALPHA font textures, static UI atlases, multi-textured draws, minified draws,
+// thin strips, and small dynamic widgets/minimaps are excluded.
+WorldLayerDrawInfo EvaluateWorldLayerDraw(
+    const DrawStateSnapshot& snap,
+    uint32_t drawMode,
+    size_t vertexStart,
+    size_t vertexCount,
+    const void* indices = nullptr,
+    uint32_t indexType = 0,
+    int32_t indexCount = 0,
+    uint32_t minSubImageUpdates = kWorldLayerMinSubImageUpdates);
+
 // Converts `count` vertex attributes of `size` GLfixed (16.16) components
 // (respecting byte `stride`, or tightly packed when `stride == 0`) to floats.
 void ConvertFixedAttributesToFloat(
