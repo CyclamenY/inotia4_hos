@@ -10,22 +10,29 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 
-// Genshin-referenced ergonomic layout (normalized against 2848x1320 real device reference):
-//   - Left D-pad center: u=0.195, v=0.755
-//   - Right Attack button center: u=0.793, v=0.660 (slightly lifted for bottom J-arc clearance)
-//   - 6 shortcut slots (IDs 8..13) on an elliptical J-arc under/right of Attack
-//   - Swap button (ID 7) placed above the upper end of the arc
-constexpr double kArcDpadCenterU = 0.195;
-constexpr double kArcDpadCenterV = 0.755;
-constexpr double kArcAttackCenterU = 0.793;
-constexpr double kArcAttackCenterV = 0.660;
-constexpr double kArcRadiusXHeightRatio = 0.305;
-constexpr double kArcRadiusYHeightRatio = 0.250;
+// General screen-size-derived ergonomic Arc layout (zero device/resolution hardcoding).
+// Anchored to both the centered 3:2 world edge E = max(0, (W - 1.5*H) / 2) and physical
+// bezel/thumb-reach bounds scaled by logical screen height H:
+//   - Left D-pad center edgeX = clamp(E + 0.066*H, 0.20*H, 0.48*H)
+//   - Left D-pad center y     = H - 0.238*H
+//   - Right Attack edgeX      = clamp(E + 0.119*H, 0.23*H, 0.48*H)
+//   - Right Attack center y   = H - 0.340*H
+//   - 6 shortcut slots (IDs 8..13) on a uniform circular arc (r = 0.268*H, 32° step)
+//   - Swap button (ID 7) aligned above the upper end of the arc
+constexpr double kWorldAspect = 1.5;
+constexpr double kArcDpadEdgeOffsetFromWorld = 0.066;
+constexpr double kArcDpadMinEdgeRatio = 0.200;
+constexpr double kArcDpadBottomRatio = 0.238;
+constexpr double kArcAttackEdgeOffsetFromWorld = 0.119;
+constexpr double kArcAttackMinEdgeRatio = 0.230;
+constexpr double kArcAttackBottomRatio = 0.340;
+constexpr double kArcMaxThumbReachRatio = 0.480;
+constexpr double kArcRadiusHeightRatio = 0.268;
 constexpr std::array<double, 6> kArcSlotAnglesDeg = {
-    132.0, 99.0, 66.0, 33.0, 0.0, -33.0
+    130.0, 98.0, 66.0, 34.0, 2.0, -30.0
 };
-constexpr double kArcSwapOffsetXHeightRatio = 0.040;
-constexpr double kArcSwapOffsetYHeightRatio = -0.170;
+constexpr double kArcSwapOffsetXHeightRatio = 0.035;
+constexpr double kArcSwapOffsetYHeightRatio = -0.172;
 constexpr int64_t kArcEdgePadding = 4;
 
 int64_t ClampCenter(int64_t center, int64_t dim, int screenDim) {
@@ -255,16 +262,29 @@ size_t PlayControlLayoutApplier::Apply(const PlayControlOffsets& offsets) {
             }
         }
 
+        const double w = static_cast<double>(screenW);
+        const double h = static_cast<double>(screenH);
+        const double worldEdgeX = std::max(0.0, (w - h * kWorldAspect) * 0.5);
+        const double maxEdgeX = h * kArcMaxThumbReachRatio;
+        const double dpadEdgeX = std::clamp(
+            worldEdgeX + h * kArcDpadEdgeOffsetFromWorld,
+            h * kArcDpadMinEdgeRatio,
+            maxEdgeX);
+        const double atkEdgeX = std::clamp(
+            worldEdgeX + h * kArcAttackEdgeOffsetFromWorld,
+            h * kArcAttackMinEdgeRatio,
+            maxEdgeX);
+
         if (dpadMain != nullptr) {
             const ControlRect cur = api_.getRelativeRect(dpadMain);
             if (cur.width > 0 && cur.height > 0) {
                 const ControlRect base = ResolveBaseRect(dpadMain, cur);
                 const int64_t targetCenterX = ClampCenter(
-                    static_cast<int64_t>(std::llround(screenW * kArcDpadCenterU)),
+                    static_cast<int64_t>(std::llround(dpadEdgeX)),
                     cur.width,
                     screenW);
                 const int64_t targetCenterY = ClampCenter(
-                    static_cast<int64_t>(std::llround(screenH * kArcDpadCenterV)),
+                    static_cast<int64_t>(std::llround(h * (1.0 - kArcDpadBottomRatio))),
                     cur.height,
                     screenH);
                 const int64_t dpadDx = (targetCenterX - cur.width / 2) - base.x;
@@ -278,19 +298,20 @@ size_t PlayControlLayoutApplier::Apply(const PlayControlOffsets& offsets) {
         }
 
         const int64_t atkCenterX =
-            static_cast<int64_t>(std::llround(screenW * kArcAttackCenterU));
+            static_cast<int64_t>(std::llround(w - atkEdgeX));
         const int64_t atkCenterY =
-            static_cast<int64_t>(std::llround(screenH * kArcAttackCenterV));
+            static_cast<int64_t>(std::llround(h * (1.0 - kArcAttackBottomRatio)));
         if (attackBtn != nullptr &&
             ApplyToControlCenter(attackBtn, atkCenterX, atkCenterY, screenW, screenH, gen)) {
             ++updatedCount;
         }
 
-        const double rx = static_cast<double>(screenH) * kArcRadiusXHeightRatio;
-        const double ry = static_cast<double>(screenH) * kArcRadiusYHeightRatio;
+        const double arcRadius = h * kArcRadiusHeightRatio;
         const double upperRad = kArcSlotAnglesDeg.back() * kPi / 180.0;
-        const int64_t upperSlotX = atkCenterX + static_cast<int64_t>(std::llround(rx * std::cos(upperRad)));
-        const int64_t upperSlotY = atkCenterY + static_cast<int64_t>(std::llround(ry * std::sin(upperRad)));
+        const int64_t upperSlotX =
+            atkCenterX + static_cast<int64_t>(std::llround(arcRadius * std::cos(upperRad)));
+        const int64_t upperSlotY =
+            atkCenterY + static_cast<int64_t>(std::llround(arcRadius * std::sin(upperRad)));
 
         if (uiRoot != nullptr) {
             const int count = api_.getCount(uiRoot);
@@ -303,16 +324,18 @@ size_t PlayControlLayoutApplier::Apply(const PlayControlOffsets& offsets) {
                 if (id >= 8 && id <= 13) {
                     const size_t slotIdx = static_cast<size_t>(id - 8);
                     const double rad = kArcSlotAnglesDeg[slotIdx] * kPi / 180.0;
-                    const int64_t cx = atkCenterX + static_cast<int64_t>(std::llround(rx * std::cos(rad)));
-                    const int64_t cy = atkCenterY + static_cast<int64_t>(std::llround(ry * std::sin(rad)));
+                    const int64_t cx =
+                        atkCenterX + static_cast<int64_t>(std::llround(arcRadius * std::cos(rad)));
+                    const int64_t cy =
+                        atkCenterY + static_cast<int64_t>(std::llround(arcRadius * std::sin(rad)));
                     if (ApplyToControlCenter(child, cx, cy, screenW, screenH, gen)) {
                         ++updatedCount;
                     }
                 } else if (id == 7) {
                     const int64_t swapX = upperSlotX +
-                        static_cast<int64_t>(std::llround(screenH * kArcSwapOffsetXHeightRatio));
+                        static_cast<int64_t>(std::llround(h * kArcSwapOffsetXHeightRatio));
                     const int64_t swapY = upperSlotY +
-                        static_cast<int64_t>(std::llround(screenH * kArcSwapOffsetYHeightRatio));
+                        static_cast<int64_t>(std::llround(h * kArcSwapOffsetYHeightRatio));
                     if (ApplyToControlCenter(child, swapX, swapY, screenW, screenH, gen)) {
                         ++updatedCount;
                     }

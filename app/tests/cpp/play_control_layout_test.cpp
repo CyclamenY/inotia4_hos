@@ -232,26 +232,40 @@ TEST(PlayControlLayoutTest, AppliesGenshinArcLayoutAndRestoresOriginal) {
     EXPECT_EQ(leftMenu.rect.x, 1);
     EXPECT_EQ(leftMenu.rect.y, 155);
 
-    // D-pad main center moves near (0.195 * 1381 = 269, 0.755 * 640 = 483)
+    // D-pad main center follows world-edge formula: E=210.5, dpadEdgeX=210.5+42.2=253, y=640-152.3=488
     const int64_t dpadCenterX = dpadMain.rect.x + dpadMain.rect.width / 2;
     const int64_t dpadCenterY = dpadMain.rect.y + dpadMain.rect.height / 2;
-    EXPECT_EQ(dpadCenterX, 269);
-    EXPECT_EQ(dpadCenterY, 483);
+    EXPECT_EQ(dpadCenterX, 253);
+    EXPECT_EQ(dpadCenterY, 488);
 
     // D-pad directional sub-zone shifts by the exact same delta as dpadMain
     EXPECT_EQ(dpadZone.rect.x - 177, dpadMain.rect.x - 10);
     EXPECT_EQ(dpadZone.rect.y - 450, dpadMain.rect.y - 378);
 
-    // Attack button sits lifted & inward at (0.793 * 1381 = 1095, 0.660 * 640 = 422)
+    // Attack button sits lifted & inward at (1381 - (210.5+76.2) = 1094, 640-217.6 = 422)
     const int64_t atkCx = actionBtn.rect.x + actionBtn.rect.width / 2;
     const int64_t atkCy = actionBtn.rect.y + actionBtn.rect.height / 2;
-    EXPECT_EQ(atkCx, 1095);
+    EXPECT_EQ(atkCx, 1094);
     EXPECT_EQ(atkCy, 422);
 
     // All 6 shortcut slots stay inside screen bounds and curve upward from slot 0 to slot 5
     EXPECT_LT(slot5.rect.y, slot0.rect.y);
     EXPECT_GT(slot5.rect.x, slot0.rect.x);
     EXPECT_LT(swapBtn.rect.y, slot5.rect.y);
+
+    // Verify 4:3 foldable inner screen (853x640) clamps to min bezel floor (130..147)
+    tree.screenW = 853;
+    tree.screenH = 640;
+    applier.Apply(PlayControlOffsets{0.0f, 0.0f, PlayControlLayoutPreset::kGenshinArc});
+    EXPECT_EQ(dpadMain.rect.x + dpadMain.rect.width / 2, 130);
+    EXPECT_EQ(853 - (actionBtn.rect.x + actionBtn.rect.width / 2), 147);
+
+    // Verify 24:9 ultra-wide (1707x640) clamps thumb reach at 0.48 * H = 307 from each edge
+    tree.screenW = 1707;
+    tree.screenH = 640;
+    applier.Apply(PlayControlOffsets{0.0f, 0.0f, PlayControlLayoutPreset::kGenshinArc});
+    EXPECT_EQ(dpadMain.rect.x + dpadMain.rect.width / 2, 307);
+    EXPECT_EQ(1707 - (actionBtn.rect.x + actionBtn.rect.width / 2), 307);
 
     // Switching back to Offset (0, 0) restores exact original coordinates
     applier.Apply(PlayControlOffsets{0.0f, 0.0f, PlayControlLayoutPreset::kOffset});
