@@ -118,6 +118,7 @@ struct Index {
   private lastInputSnapshotJson: string = '';
   private lastExitSnapshotJson: string = '';
   private exitTerminating: boolean = false;
+  private hudScroller: Scroller = new Scroller();
 
   aboutToAppear(): void {
     this.syncFilterHudState();
@@ -427,13 +428,24 @@ struct Index {
       if (DEBUG_HUD_ENABLED) {
         if (this.showHud) {
           Column({ space: 6 }) {
-            Text(`Inotia 4 (${this.nativeVersion})`)
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#FFFFFF')
-            Text(this.shellStatus)
-              .fontSize(12)
-              .fontColor('#D0D5DD')
+            Row({ space: 12 }) {
+              Text(`Inotia 4 (${this.nativeVersion})`)
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+              Button('Hide HUD')
+                .fontSize(11)
+                .height(26)
+                .onClick(() => {
+                  this.showHud = false;
+                })
+            }
+            .alignItems(VerticalAlign.Center)
+            Scroll(this.hudScroller) {
+              Column({ space: 6 }) {
+                Text(this.shellStatus)
+                  .fontSize(12)
+                  .fontColor('#D0D5DD')
             Text(this.runtimeStatus)
               .fontSize(12)
               .fontColor('#FDE68A')
@@ -663,16 +675,17 @@ struct Index {
                 .onClick(() => {
                   this.cycleFilterMode();
                 })
-              Button('Hide HUD')
-                .fontSize(12)
-                .height(30)
-                .onClick(() => {
-                  this.showHud = false;
-                })
             }
+              }
+              .alignItems(HorizontalAlign.Start)
+            }
+            .scrollBar(BarState.Auto)
+            .edgeEffect(EdgeEffect.Fade)
+            .constraintSize({ maxHeight: '72%' })
           }
           .padding({ left: 14, right: 14, top: 10, bottom: 10 })
-          .margin({ left: this.hudMarginLeft(), top: this.hudMarginTop() })
+          .margin({ left: this.hudMarginLeft(), top: this.hudMarginTop(), bottom: 12 })
+          .constraintSize({ maxHeight: '88%' })
           .backgroundColor('#B0101828')
           .borderRadius(8)
           .alignItems(HorizontalAlign.Start)
