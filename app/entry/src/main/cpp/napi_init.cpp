@@ -372,6 +372,31 @@ napi_value GetGlesMajorVersion(napi_env env, napi_callback_info /*info*/) {
     return CreateNapiInt32(env, major);
 }
 
+napi_value SetStaticAtlasSharpness(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 1) {
+        return nullptr;
+    }
+    double rawSharpness = inotia4::bridge::gles_shim::kDefaultStaticAtlasSharpness;
+    if (napi_get_value_double(env, args[0], &rawSharpness) != napi_ok) {
+        return nullptr;
+    }
+    const float clamped = inotia4::bridge::gles_shim::ClampStaticAtlasSharpness(
+        static_cast<float>(rawSharpness));
+    inotia4::bridge::gles_shim::SetStaticAtlasSharpness(clamped);
+    inotia4::bridge::gles_shim::MarkFrameDirty();
+    return nullptr;
+}
+
+napi_value GetStaticAtlasSharpness(napi_env env, napi_callback_info /*info*/) {
+    napi_value result = nullptr;
+    napi_create_double(
+        env, static_cast<double>(inotia4::bridge::gles_shim::GetStaticAtlasSharpness()), &result);
+    return result;
+}
+
 napi_value SetSharpBilinearEnabled(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1]{};
@@ -525,6 +550,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getTextureFilterMode", nullptr, GetTextureFilterMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getEffectiveTextureFilterMode", nullptr, GetEffectiveTextureFilterMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getGlesMajorVersion", nullptr, GetGlesMajorVersion, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setStaticAtlasSharpness", nullptr, SetStaticAtlasSharpness, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getStaticAtlasSharpness", nullptr, GetStaticAtlasSharpness, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollTextInputRequest", nullptr, PollTextInputRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitTextInputResult", nullptr, SubmitTextInputResult, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSafeInsets", nullptr, SetSafeInsets, nullptr, nullptr, nullptr, napi_default, nullptr},

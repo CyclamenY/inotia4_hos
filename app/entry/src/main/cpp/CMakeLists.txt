@@ -12,6 +12,7 @@ add_library(inotia4_core STATIC
     bridge/loader/symbol_router.cpp
     bridge/bionic_compat/bionic_compat_core.cpp
     bridge/gles_shim/gles_state_machine.cpp
+    bridge/gles_shim/gles_texture_preprocess.cpp
     bridge/jni_bridge/jni_inventory.cpp
     bridge/jni_bridge/jni_runtime.cpp
     bridge/jni_bridge/jni_entry_wrappers.cpp

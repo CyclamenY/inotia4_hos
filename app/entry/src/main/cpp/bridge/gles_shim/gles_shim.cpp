@@ -16,6 +16,7 @@
 #include "bridge/gles_shim/gles_post_process.h"
 #include "bridge/gles_shim/gles_state_machine.h"
 #include "bridge/gles_shim/gles_symbol_table.h"
+#include "bridge/gles_shim/gles_texture_preprocess.h"
 #include "core/fixed_point.h"
 
 #undef LOG_DOMAIN
@@ -195,12 +196,17 @@ uniform int uTexEnvMode;
 uniform int uSharpBilinearEnabled;
 uniform vec2 uTexSize;
 uniform vec2 uTexScale;
+uniform int uTexFilterKind;
+uniform ivec2 uTexMaxTexel;
 uniform int uUseTexture1;
 uniform int uTex1IsAlpha;
 uniform sampler2D uTexture1;
 uniform int uTexEnvMode1;
 uniform vec2 uTex1Size;
 uniform vec2 uTex1Scale;
+uniform int uTex1FilterKind;
+uniform ivec2 uTex1MaxTexel;
+uniform float uStaticAtlasSharpness;
 uniform int uAlphaTestEnabled;
 uniform int uAlphaFunc;
 uniform float uAlphaRef;
@@ -239,6 +245,187 @@ vec2 resolveSampleUv(sampler2D texSampler, vec2 uv, int isAlpha, vec2 fallbackSi
     return computeSharpBilinearUv(uv, activeSize, scale);
 }
 
+vec4 catmullRomWeights(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return vec4(
+        -0.5 * t + t2 - 0.5 * t3,
+         1.0 - 2.5 * t2 + 1.5 * t3,
+         0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3);
+}
+
+float atlasLuma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+// Alpha-safe anti-ringing 4x4 Catmull-Rom + mild 5-tap CAS sharpening for static
+// GL_RGBA atlases (portraits, title illustrations, UI panels/icons).
+// Accumulates premultiplied RGB weighted by alpha so transparent (a==0) pixels
+// never cause dark halos, clamps both RGB and alpha to local 2x2 visible bounds
+// so negative bicubic lobes cannot leak alpha into transparent gutters, and
+// clamps texelFetch to content bounds to avoid uninitialized POT padding.
+void accumulateVisibleBounds(
+    vec4 s,
+    inout vec3 minRgb,
+    inout vec3 maxRgb,
+    inout float minL,
+    inout float maxL,
+    inout bool anyVisible) {
+    if (s.a <= 0.0) {
+        return;
+    }
+    float l = atlasLuma(s.rgb);
+    if (!anyVisible) {
+        minRgb = s.rgb;
+        maxRgb = s.rgb;
+        minL = l;
+        maxL = l;
+        anyVisible = true;
+    } else {
+        minRgb = min(minRgb, s.rgb);
+        maxRgb = max(maxRgb, s.rgb);
+        minL = min(minL, l);
+        maxL = max(maxL, l);
+    }
+}
+
+vec4 fetchClampedTexel(sampler2D texSampler, ivec2 p, ivec2 maxTexel) {
+    return texelFetch(texSampler, clamp(p, ivec2(0), maxTexel), 0);
+}
+
+vec4 sampleStaticAtlasAdaptive(
+    sampler2D texSampler,
+    vec2 uv,
+    ivec2 maxTexelHint) {
+    ivec2 hwSizeI = textureSize(texSampler, 0);
+    if (hwSizeI.x <= 0 || hwSizeI.y <= 0) {
+        return texture(texSampler, uv);
+    }
+    ivec2 hwMax = max(hwSizeI - 1, ivec2(0));
+    ivec2 maxTexel = (maxTexelHint.x >= 0 && maxTexelHint.y >= 0)
+        ? min(maxTexelHint, hwMax)
+        : hwMax;
+    vec2 texSize = vec2(hwSizeI);
+
+    vec2 pp = uv * texSize - 0.5;
+    vec2 fp = floor(pp);
+    ivec2 p0 = ivec2(fp);
+    vec2 f = pp - fp;
+
+    // Evaluate 4 center bilinear taps first for alpha-safe bounds and fallback.
+    vec4 cf = fetchClampedTexel(texSampler, p0 + ivec2(0, 0), maxTexel);
+    vec4 cg = fetchClampedTexel(texSampler, p0 + ivec2(1, 0), maxTexel);
+    vec4 cj = fetchClampedTexel(texSampler, p0 + ivec2(0, 1), maxTexel);
+    vec4 ck = fetchClampedTexel(texSampler, p0 + ivec2(1, 1), maxTexel);
+
+    vec3 min4Rgb = vec3(1.0);
+    vec3 max4Rgb = vec3(0.0);
+    float minL = 1.0;
+    float maxL = 0.0;
+    bool anyVisible = false;
+    accumulateVisibleBounds(cf, min4Rgb, max4Rgb, minL, maxL, anyVisible);
+    accumulateVisibleBounds(cg, min4Rgb, max4Rgb, minL, maxL, anyVisible);
+    accumulateVisibleBounds(cj, min4Rgb, max4Rgb, minL, maxL, anyVisible);
+    accumulateVisibleBounds(ck, min4Rgb, max4Rgb, minL, maxL, anyVisible);
+
+    // Prevent signed Catmull-Rom negative lobes from leaking non-zero alpha into
+    // fully transparent gutters.
+    if (!anyVisible) {
+        return vec4(cf.rgb, 0.0);
+    }
+
+    float min4A = min(min(cf.a, cg.a), min(cj.a, ck.a));
+    float max4A = max(max(cf.a, cg.a), max(cj.a, ck.a));
+
+    float bW00 = (1.0 - f.x) * (1.0 - f.y);
+    float bW10 = f.x * (1.0 - f.y);
+    float bW01 = (1.0 - f.x) * f.y;
+    float bW11 = f.x * f.y;
+    float bAlpha = cf.a * bW00 + cg.a * bW10 + cj.a * bW01 + ck.a * bW11;
+    vec3 bPremul = cf.rgb * (cf.a * bW00) + cg.rgb * (cg.a * bW10) +
+                   cj.rgb * (cj.a * bW01) + ck.rgb * (ck.a * bW11);
+    vec3 bilinRgb = (bAlpha > 1e-4) ? (bPremul / bAlpha) : min4Rgb;
+
+    vec4 wx = catmullRomWeights(f.x);
+    vec4 wy = catmullRomWeights(f.y);
+    vec3 premulSum = vec3(0.0);
+    float alphaSum = 0.0;
+    // Cache 4x4 grid so the 5-tap CAS cross reuses already-fetched texels.
+    vec4 grid[16];
+    for (int j = 0; j < 4; ++j) {
+        float rowW = wy[j];
+        int ty = clamp(p0.y + j - 1, 0, maxTexel.y);
+        for (int i = 0; i < 4; ++i) {
+            int tx = clamp(p0.x + i - 1, 0, maxTexel.x);
+            vec4 s = texelFetch(texSampler, ivec2(tx, ty), 0);
+            grid[j * 4 + i] = s;
+            float wa = wx[i] * rowW * s.a;
+            premulSum += s.rgb * wa;
+            alphaSum += wa;
+        }
+    }
+
+    float outA = clamp(alphaSum, min4A, max4A);
+    vec3 bicubicRgb = (alphaSum > max(0.25 * bAlpha, 1e-4))
+        ? clamp(premulSum / alphaSum, min4Rgb, max4Rgb)
+        : bilinRgb;
+
+    // True 5-tap CAS cross around the nearest center texel in the 4x4 grid
+    // (indices (1..2, 1..2) always have all 4 cardinal neighbors inside 0..3).
+    int ci = (f.x >= 0.5) ? 2 : 1;
+    int cjIdx = (f.y >= 0.5) ? 2 : 1;
+    vec4 cm = grid[cjIdx * 4 + ci];
+    if (cm.a > 0.0) {
+        vec4 cn = grid[(cjIdx - 1) * 4 + ci];
+        vec4 cs = grid[(cjIdx + 1) * 4 + ci];
+        vec4 cw = grid[cjIdx * 4 + (ci - 1)];
+        vec4 ce = grid[cjIdx * 4 + (ci + 1)];
+        vec3 nRgb = (cn.a > 0.0) ? cn.rgb : cm.rgb;
+        vec3 sRgb = (cs.a > 0.0) ? cs.rgb : cm.rgb;
+        vec3 wRgb = (cw.a > 0.0) ? cw.rgb : cm.rgb;
+        vec3 eRgb = (ce.a > 0.0) ? ce.rgb : cm.rgb;
+        float mL = atlasLuma(cm.rgb);
+        float nL = atlasLuma(nRgb);
+        float sL = atlasLuma(sRgb);
+        float wL = atlasLuma(wRgb);
+        float eL = atlasLuma(eRgb);
+        float mn5 = min(mL, min(min(nL, sL), min(wL, eL)));
+        float mx5 = max(mL, max(max(nL, sL), max(wL, eL)));
+        float amp = clamp(min(mn5, 1.0 - mx5) / max(mx5, 1e-4), 0.0, 1.0);
+        // Runtime-tunable CAS sharpening lobe clamped to [min4Rgb, max4Rgb].
+        // At uStaticAtlasSharpness == 0.0, only anti-ringing Catmull-Rom applies.
+        float sharp = clamp(uStaticAtlasSharpness, 0.0, 1.0);
+        if (sharp > 0.0) {
+            float peak = -1.0 / mix(8.0, 5.0, sharp);
+            float wCas = sqrt(amp) * peak;
+            vec3 casDelta = ((wCas * (nRgb + sRgb + wRgb + eRgb) + cm.rgb) / (4.0 * wCas + 1.0)) - cm.rgb;
+            bicubicRgb = clamp(bicubicRgb + casDelta, min4Rgb, max4Rgb);
+        }
+    }
+    return vec4(bicubicRgb, outA);
+}
+
+// Values match TextureSamplePath enum: 0=kLinear, 1=kSharpBilinear, 2=kStaticAtlasAdaptive.
+vec4 sampleUnitTexture(
+    sampler2D texSampler,
+    vec2 uv,
+    int isAlpha,
+    int filterKind,
+    vec2 fallbackSize,
+    vec2 scale,
+    ivec2 maxTexelHint) {
+    // Keep GL_ALPHA (OH_Drawing vector font) textures strictly on raw GL_LINEAR.
+    if (isAlpha != 0 || filterKind == 0) {
+        return texture(texSampler, uv);
+    }
+    if (filterKind == 2) {
+        return sampleStaticAtlasAdaptive(texSampler, uv, maxTexelHint);
+    }
+    vec2 uvResolved = resolveSampleUv(texSampler, uv, isAlpha, fallbackSize, scale);
+    return texture(texSampler, uvResolved);
+}
+
 vec4 applyTexEnv(vec4 prev, vec4 tex, int isAlpha, int mode) {
     if (isAlpha != 0) {
         // OpenGL ES 1.1 Table 3.18: GL_ALPHA textures preserve prev.rgb across texEnv modes.
@@ -259,12 +446,14 @@ vec4 applyTexEnv(vec4 prev, vec4 tex, int isAlpha, int mode) {
 void main() {
     vec4 color = vColor;
     if (uUseTexture != 0) {
-        vec2 uv0 = resolveSampleUv(uTexture, vTexCoord, uTexIsAlpha, uTexSize, uTexScale);
-        color = applyTexEnv(color, texture(uTexture, uv0), uTexIsAlpha, uTexEnvMode);
+        vec4 t0 = sampleUnitTexture(
+            uTexture, vTexCoord, uTexIsAlpha, uTexFilterKind, uTexSize, uTexScale, uTexMaxTexel);
+        color = applyTexEnv(color, t0, uTexIsAlpha, uTexEnvMode);
     }
     if (uUseTexture1 != 0) {
-        vec2 uv1 = resolveSampleUv(uTexture1, vTexCoord1, uTex1IsAlpha, uTex1Size, uTex1Scale);
-        color = applyTexEnv(color, texture(uTexture1, uv1), uTex1IsAlpha, uTexEnvMode1);
+        vec4 t1 = sampleUnitTexture(
+            uTexture1, vTexCoord1, uTex1IsAlpha, uTex1FilterKind, uTex1Size, uTex1Scale, uTex1MaxTexel);
+        color = applyTexEnv(color, t1, uTex1IsAlpha, uTexEnvMode1);
     }
     if (uAlphaTestEnabled != 0) {
         bool pass = true;
@@ -302,12 +491,17 @@ struct ShaderCache {
     GLint uSharpBilinearEnabled = -1;
     GLint uTexSize = -1;
     GLint uTexScale = -1;
+    GLint uTexFilterKind = -1;
+    GLint uTexMaxTexel = -1;
     GLint uUseTexture1 = -1;
     GLint uTex1IsAlpha = -1;
     GLint uTexture1 = -1;
     GLint uTexEnvMode1 = -1;
     GLint uTex1Size = -1;
     GLint uTex1Scale = -1;
+    GLint uTex1FilterKind = -1;
+    GLint uTex1MaxTexel = -1;
+    GLint uStaticAtlasSharpness = -1;
     GLint uAlphaTestEnabled = -1;
     GLint uAlphaFunc = -1;
     GLint uAlphaRef = -1;
@@ -320,8 +514,10 @@ ShaderCache g_shader;
 GlesPostProcessor g_postProcessor;
 std::atomic<bool> g_frameDirty{false};
 std::atomic<int32_t> g_glesMajorVersion{0};
+std::atomic<int32_t> g_maxTextureSize{0};
 std::atomic<bool> g_postProcessReady{false};
 std::atomic<int32_t> g_filterMode{static_cast<int32_t>(TextureFilterMode::kFsr)};
+std::atomic<float> g_staticAtlasSharpness{kDefaultStaticAtlasSharpness};
 bool g_shaderUsingEs3 = false;
 
 GLuint CompileShader(GLenum type, const char* source) {
@@ -398,12 +594,17 @@ bool LinkMainShaderProgram(const char* vsSrc, const char* fsSrc, bool isEs3) {
     g_shader.uSharpBilinearEnabled = ::glGetUniformLocation(prog, "uSharpBilinearEnabled");
     g_shader.uTexSize = ::glGetUniformLocation(prog, "uTexSize");
     g_shader.uTexScale = ::glGetUniformLocation(prog, "uTexScale");
+    g_shader.uTexFilterKind = ::glGetUniformLocation(prog, "uTexFilterKind");
+    g_shader.uTexMaxTexel = ::glGetUniformLocation(prog, "uTexMaxTexel");
     g_shader.uUseTexture1 = ::glGetUniformLocation(prog, "uUseTexture1");
     g_shader.uTex1IsAlpha = ::glGetUniformLocation(prog, "uTex1IsAlpha");
     g_shader.uTexture1 = ::glGetUniformLocation(prog, "uTexture1");
     g_shader.uTexEnvMode1 = ::glGetUniformLocation(prog, "uTexEnvMode1");
     g_shader.uTex1Size = ::glGetUniformLocation(prog, "uTex1Size");
     g_shader.uTex1Scale = ::glGetUniformLocation(prog, "uTex1Scale");
+    g_shader.uTex1FilterKind = ::glGetUniformLocation(prog, "uTex1FilterKind");
+    g_shader.uTex1MaxTexel = ::glGetUniformLocation(prog, "uTex1MaxTexel");
+    g_shader.uStaticAtlasSharpness = ::glGetUniformLocation(prog, "uStaticAtlasSharpness");
     g_shader.uAlphaTestEnabled = ::glGetUniformLocation(prog, "uAlphaTestEnabled");
     g_shader.uAlphaFunc = ::glGetUniformLocation(prog, "uAlphaFunc");
     g_shader.uAlphaRef = ::glGetUniformLocation(prog, "uAlphaRef");
@@ -526,7 +727,9 @@ void ApplyDrawUniforms(
     const DrawStateSnapshot& snap,
     bool sharpBilinearEnabled,
     TextureScale scale0,
-    TextureScale scale1) {
+    TextureScale scale1,
+    TextureSamplePath path0,
+    TextureSamplePath path1) {
     ::glUseProgram(g_shader.program);
     if (g_shader.uMVP >= 0) {
         ::glUniformMatrix4fv(g_shader.uMVP, 1, GL_FALSE, snap.mvp.m.data());
@@ -561,6 +764,21 @@ void ApplyDrawUniforms(
     if (g_shader.uTexEnvMode >= 0) {
         ::glUniform1i(g_shader.uTexEnvMode, EncodeTexEnvMode(snap.texEnvMode));
     }
+    auto applyUnitFilterUniforms = [](GLint kindLoc, GLint maxTexelLoc,
+                                      TextureSamplePath path, const TextureMetadata& meta) {
+        if (kindLoc >= 0) {
+            ::glUniform1i(kindLoc, static_cast<int>(path));
+        }
+        if (maxTexelLoc >= 0) {
+            const GLint maxX = (meta.contentWidth > 0)
+                ? static_cast<GLint>(meta.contentWidth - 1)
+                : -1;
+            const GLint maxY = (meta.contentHeight > 0)
+                ? static_cast<GLint>(meta.contentHeight - 1)
+                : -1;
+            ::glUniform2i(maxTexelLoc, maxX, maxY);
+        }
+    };
     if (g_shader.uTexSize >= 0) {
         ::glUniform2f(
             g_shader.uTexSize,
@@ -570,6 +788,7 @@ void ApplyDrawUniforms(
     if (g_shader.uTexScale >= 0) {
         ::glUniform2f(g_shader.uTexScale, scale0.x, scale0.y);
     }
+    applyUnitFilterUniforms(g_shader.uTexFilterKind, g_shader.uTexMaxTexel, path0, snap.textureMeta);
     if (g_shader.uUseTexture1 >= 0) {
         ::glUniform1i(g_shader.uUseTexture1, snap.useTexture1 ? 1 : 0);
     }
@@ -590,6 +809,12 @@ void ApplyDrawUniforms(
     }
     if (g_shader.uTex1Scale >= 0) {
         ::glUniform2f(g_shader.uTex1Scale, scale1.x, scale1.y);
+    }
+    applyUnitFilterUniforms(g_shader.uTex1FilterKind, g_shader.uTex1MaxTexel, path1, snap.texture1Meta);
+    if (g_shader.uStaticAtlasSharpness >= 0) {
+        ::glUniform1f(
+            g_shader.uStaticAtlasSharpness,
+            g_staticAtlasSharpness.load(std::memory_order_acquire));
     }
     if (g_shader.uAlphaTestEnabled >= 0) {
         ::glUniform1i(g_shader.uAlphaTestEnabled, snap.alphaTestEnabled ? 1 : 0);
@@ -832,24 +1057,34 @@ void ExecuteDrawCall(
     }
 
     const bool sharpEnabled = (effectiveMode != TextureFilterMode::kLinear);
+    const int32_t shaderGlesMajor = g_shaderUsingEs3 ? 3 : 2;
+    TextureScale rawScale0{};
+    TextureScale rawScale1{};
     TextureScale scale0{};
     TextureScale scale1{};
+    TextureSamplePath path0 = TextureSamplePath::kLinear;
+    TextureSamplePath path1 = TextureSamplePath::kLinear;
     if (sharpEnabled) {
         if (snap.useTexture && !snap.textureIsAlpha &&
             snap.textureMeta.width > 0 && snap.textureMeta.height > 0) {
-            scale0 = ComputeDrawTextureScale(
+            rawScale0 = ComputeDrawTextureScale(
                 snap, 0, drawMode, vertexStart, vertexCount, indices, indexType, indexCount);
             if (mmpxOutputTex != 0) {
                 // MMPX already doubled the texture resolution (2*texW x 2*texH).
-                scale0.x *= 0.5f;
-                scale0.y *= 0.5f;
+                rawScale0.x *= 0.5f;
+                rawScale0.y *= 0.5f;
             }
-            scale0 = ClampSharpBilinearScale(scale0);
+            path0 = ResolveTextureSamplePath(
+                effectiveMode, shaderGlesMajor, snap.textureIsAlpha, snap.textureMeta, rawScale0);
+            scale0 = ClampSharpBilinearScale(rawScale0);
         }
         if (snap.useTexture1 && !snap.texture1IsAlpha &&
             snap.texture1Meta.width > 0 && snap.texture1Meta.height > 0) {
-            scale1 = ClampSharpBilinearScale(ComputeDrawTextureScale(
-                snap, 1, drawMode, vertexStart, vertexCount, indices, indexType, indexCount));
+            rawScale1 = ComputeDrawTextureScale(
+                snap, 1, drawMode, vertexStart, vertexCount, indices, indexType, indexCount);
+            path1 = ResolveTextureSamplePath(
+                effectiveMode, shaderGlesMajor, snap.texture1IsAlpha, snap.texture1Meta, rawScale1);
+            scale1 = ClampSharpBilinearScale(rawScale1);
         }
     }
 
@@ -858,9 +1093,15 @@ void ExecuteDrawCall(
         mmpxTexGuard.Bind(mmpxOutputTex);
         snap.textureMeta.width *= 2;
         snap.textureMeta.height *= 2;
+        if (snap.textureMeta.contentWidth > 0) snap.textureMeta.contentWidth *= 2;
+        if (snap.textureMeta.contentHeight > 0) snap.textureMeta.contentHeight *= 2;
+        // MMPX output is always a dynamic world-layer texture, never static RGBA adaptive.
+        path0 = (path0 == TextureSamplePath::kStaticAtlasAdaptive)
+            ? TextureSamplePath::kSharpBilinear
+            : path0;
     }
 
-    ApplyDrawUniforms(snap, sharpEnabled, scale0, scale1);
+    ApplyDrawUniforms(snap, sharpEnabled, scale0, scale1, path0, path1);
 
     ScopedAttribBindings bindings{
         g_shader.aPosition, g_shader.aColor, g_shader.aTexCoord, g_shader.aTexCoord1};
@@ -1099,6 +1340,47 @@ void ShimTexEnvxv(GLenum target, GLenum pname, const GLfixed* params) {
     g_state.TexEnvxv(target, pname, params);
 }
 
+const GLvoid* MaybeDilateStaticRgbaPixels(
+    GLenum target,
+    GLint level,
+    GLint xoffset,
+    GLint yoffset,
+    GLsizei width,
+    GLsizei height,
+    GLenum format,
+    GLenum type,
+    const GLvoid* pixels,
+    uint32_t priorSubImageUpdateCount,
+    std::vector<uint8_t>* scratch) {
+    const int32_t maxTexSize = g_maxTextureSize.load(std::memory_order_acquire);
+    if (!ShouldDilateStaticRgbaUpload(
+            static_cast<uint32_t>(target),
+            static_cast<int32_t>(level),
+            static_cast<int32_t>(xoffset),
+            static_cast<int32_t>(yoffset),
+            static_cast<int32_t>(width),
+            static_cast<int32_t>(height),
+            static_cast<uint32_t>(format),
+            static_cast<uint32_t>(type),
+            pixels,
+            priorSubImageUpdateCount,
+            maxTexSize)) {
+        return pixels;
+    }
+    const auto* src = static_cast<const uint8_t*>(pixels);
+    if (!HasDilatableTransparentEdge(src, static_cast<int32_t>(width), static_cast<int32_t>(height))) {
+        return pixels;
+    }
+    const size_t byteCount = static_cast<size_t>(width) * static_cast<size_t>(height) * 4U;
+    scratch->assign(src, src + byteCount);
+    DilateRgbaTransparentEdges(
+        scratch->data(),
+        static_cast<int32_t>(width),
+        static_cast<int32_t>(height),
+        kDefaultEdgeDilationIterations);
+    return scratch->data();
+}
+
 void ShimTexImage2D(
     GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
     GLint border, GLenum format, GLenum type, const GLvoid* pixels) {
@@ -1110,7 +1392,10 @@ void ShimTexImage2D(
     const GLint gl2InternalFormat = (internalformat != static_cast<GLint>(format))
         ? static_cast<GLint>(format)
         : internalformat;
-    ::glTexImage2D(target, level, gl2InternalFormat, width, height, border, format, type, pixels);
+    std::vector<uint8_t> dilatedScratch;
+    const GLvoid* uploadPixels = MaybeDilateStaticRgbaPixels(
+        target, level, 0, 0, width, height, format, type, pixels, 0, &dilatedScratch);
+    ::glTexImage2D(target, level, gl2InternalFormat, width, height, border, format, type, uploadPixels);
 }
 
 void ShimTexParameterf(GLenum target, GLenum pname, GLfloat param) {
@@ -1128,11 +1413,22 @@ void ShimTexParameterx(GLenum target, GLenum pname, GLfixed param) {
 void ShimTexSubImage2D(
     GLenum target, GLint level, GLint xoffset, GLint yoffset,
     GLsizei width, GLsizei height, GLenum format, GLenum type, const GLvoid* pixels) {
+    uint32_t priorUpdates = 0;
     {
         std::lock_guard<std::mutex> lock(g_shimMutex);
-        g_state.TexSubImage2D(target, level);
+        priorUpdates = g_state.ActiveTextureMetadata(target).subImageUpdateCount;
+        g_state.TexSubImage2D(
+            target,
+            level,
+            static_cast<int32_t>(xoffset),
+            static_cast<int32_t>(yoffset),
+            static_cast<int32_t>(width),
+            static_cast<int32_t>(height));
     }
-    ::glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, pixels);
+    std::vector<uint8_t> dilatedScratch;
+    const GLvoid* uploadPixels = MaybeDilateStaticRgbaPixels(
+        target, level, xoffset, yoffset, width, height, format, type, pixels, priorUpdates, &dilatedScratch);
+    ::glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, uploadPixels);
 }
 
 void ShimTranslatex(GLfixed x, GLfixed y, GLfixed z) {
@@ -1260,6 +1556,9 @@ bool InitializeGlesShim(int32_t glesMajorVersion) {
     g_frameDirty.store(false, std::memory_order_release);
     const int32_t normalizedMajor = (glesMajorVersion >= 3) ? 3 : 2;
     g_glesMajorVersion.store(normalizedMajor, std::memory_order_release);
+    GLint maxTexSize = 0;
+    ::glGetIntegerv(GL_MAX_TEXTURE_SIZE, &maxTexSize);
+    g_maxTextureSize.store(static_cast<int32_t>(maxTexSize), std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_shimMutex);
     g_state = GlesStateMachine{};
     if (!EnsureShaderProgram()) {
@@ -1290,6 +1589,7 @@ void DestroyGlesShimResources() {
     g_frameDirty.store(false, std::memory_order_release);
     g_postProcessReady.store(false, std::memory_order_release);
     g_glesMajorVersion.store(0, std::memory_order_release);
+    g_maxTextureSize.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_shimMutex);
     g_postProcessor.DestroyResources();
     if (g_shader.program != 0) {
@@ -1308,6 +1608,7 @@ void ResetGlesShimContext() {
     g_frameDirty.store(false, std::memory_order_release);
     g_postProcessReady.store(false, std::memory_order_release);
     g_glesMajorVersion.store(0, std::memory_order_release);
+    g_maxTextureSize.store(0, std::memory_order_release);
     std::lock_guard<std::mutex> lock(g_shimMutex);
     g_postProcessor.ResetHandles();
     g_shader = ShaderCache{};
@@ -1345,6 +1646,14 @@ TextureFilterMode GetEffectiveTextureFilterMode() {
 
 void SetSharpBilinearEnabled(bool enabled) {
     SetTextureFilterMode(enabled ? TextureFilterMode::kSharpBilinear : TextureFilterMode::kLinear);
+}
+
+void SetStaticAtlasSharpness(float sharpness) {
+    g_staticAtlasSharpness.store(ClampStaticAtlasSharpness(sharpness), std::memory_order_release);
+}
+
+float GetStaticAtlasSharpness() {
+    return ClampStaticAtlasSharpness(g_staticAtlasSharpness.load(std::memory_order_acquire));
 }
 
 bool IsSharpBilinearEnabled() {

@@ -8,6 +8,7 @@
 #include "bridge/gles_shim/gles_enums.h"
 #include "bridge/gles_shim/gles_state_machine.h"
 #include "bridge/gles_shim/gles_symbol_table.h"
+#include "bridge/gles_shim/gles_texture_preprocess.h"
 #include "bridge/loader/symbol_router.h"
 
 namespace {
@@ -980,6 +981,287 @@ TEST(GlesFilterPolicyTest, ComputesDynamicFboSizesAndRebuildGuards) {
     EXPECT_TRUE(NeedsFboRebuild(fsrPhone, fsrSquare));
     EXPECT_FALSE(NeedsFboRebuild(fsrPhone, FboDimensions{}));
     EXPECT_FALSE(NeedsFboRebuild(FboDimensions{}, FboDimensions{}));
+}
+
+TEST(GlesTexturePreprocessTest, ShouldDilateOnlyInitialBoundedStaticRgbaUploads) {
+    uint8_t dummy[16]{};
+
+    EXPECT_TRUE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_TRUE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 2048, 2048,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+
+    // GL_ALPHA fonts, GL_RGB world layer, and non-UNSIGNED_BYTE types excluded.
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 512, 512,
+        gl_const::kAlpha, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 512, 512,
+        gl_const::kRgb, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedShort, dummy, 0));
+
+    // 1x1 uniform tints, oversized atlases, non-zero offsets, repeated updates,
+    // mip levels, null pixels, and invalid GL max texture size excluded.
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 1, 1,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, kMaxPreprocessTextureSize + 1, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 1024, 1024,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0, 512));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 4, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 1));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 1, 0, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        gl_const::kTexture2D, 0, 0, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, nullptr, 0));
+    EXPECT_FALSE(ShouldDilateStaticRgbaUpload(
+        0x8515 /* GL_TEXTURE_CUBE_MAP_POSITIVE_X */, 0, 0, 0, 512, 512,
+        gl_const::kRgba, gl_const::kUnsignedByte, dummy, 0));
+}
+
+TEST(GlesTexturePreprocessTest, DilatesZeroRgbAndStaleRgbEdgesWithoutModifyingAlpha) {
+    // 5x5 image: single opaque red pixel at center (2, 2), surrounded by
+    // transparent black pixels (0,0,0,0) and one stale magenta pixel (255,0,255,0)
+    // at (2, 1). With iterations=1 only the 8 immediate neighbors should change.
+    constexpr int32_t kW = 5;
+    constexpr int32_t kH = 5;
+    std::vector<uint8_t> img(kW * kH * 4, 0);
+    auto setPx = [&](int32_t x, int32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        const size_t off = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4U;
+        img[off + 0] = r;
+        img[off + 1] = g;
+        img[off + 2] = b;
+        img[off + 3] = a;
+    };
+    setPx(2, 2, 200, 60, 40, 255);
+    setPx(2, 1, 255, 0, 255, 0); // stale hidden RGB in transparent pixel
+
+    const std::vector<uint8_t> original = img;
+    ASSERT_TRUE(HasDilatableTransparentEdge(img.data(), kW, kH));
+
+    const size_t filled = DilateRgbaTransparentEdges(img.data(), kW, kH, 1);
+    EXPECT_EQ(filled, 8U);
+
+    // Every single alpha byte must remain strictly identical.
+    for (size_t i = 0; i < kW * kH; ++i) {
+        EXPECT_EQ(img[i * 4U + 3U], original[i * 4U + 3U]) << "Alpha modified at idx=" << i;
+    }
+
+    // Center opaque pixel untouched.
+    const size_t cOff = (2 * kW + 2) * 4U;
+    EXPECT_EQ(img[cOff + 0], 200);
+    EXPECT_EQ(img[cOff + 1], 60);
+    EXPECT_EQ(img[cOff + 2], 40);
+
+    // Stale magenta neighbor overwritten with center red.
+    const size_t staleOff = (1 * kW + 2) * 4U;
+    EXPECT_EQ(img[staleOff + 0], 200);
+    EXPECT_EQ(img[staleOff + 1], 60);
+    EXPECT_EQ(img[staleOff + 2], 40);
+
+    // Ring-2 corner (0, 0) untouched when iterations == 1.
+    EXPECT_EQ(img[0], 0);
+    EXPECT_EQ(img[1], 0);
+    EXPECT_EQ(img[2], 0);
+
+    // Calling with iterations == 2 on the original image reaches both rings (8 + 16 = 24).
+    std::vector<uint8_t> img2 = original;
+    const size_t filled2 = DilateRgbaTransparentEdges(img2.data(), kW, kH, 2);
+    EXPECT_EQ(filled2, 24U);
+    EXPECT_EQ(img2[0], 200);
+    EXPECT_EQ(img2[1], 60);
+    EXPECT_EQ(img2[2], 40);
+    EXPECT_EQ(img2[3], 0);
+    for (size_t i = 0; i < kW * kH; ++i) {
+        EXPECT_EQ(img2[i * 4U + 3U], original[i * 4U + 3U]) << "Alpha modified at idx=" << i;
+    }
+}
+
+TEST(GlesTexturePreprocessTest, WeightsCardinalAndHigherAlphaNeighbors) {
+    // 3x3 image verifying cardinal (w=2*a) vs diagonal (w=1*a) neighbor weighting.
+    constexpr int32_t kW = 3;
+    constexpr int32_t kH = 3;
+    std::vector<uint8_t> img(kW * kH * 4, 0);
+    auto setPx = [&](int32_t x, int32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        const size_t off = (static_cast<size_t>(y) * kW + static_cast<size_t>(x)) * 4U;
+        img[off + 0] = r;
+        img[off + 1] = g;
+        img[off + 2] = b;
+        img[off + 3] = a;
+    };
+    setPx(1, 0, 255, 0, 0, 200); // cardinal north, high alpha
+    setPx(0, 0, 0, 0, 255, 20);  // diagonal NW, low alpha
+    setPx(2, 1, 0, 255, 0, 200); // cardinal east, high alpha
+
+    const size_t filled = DilateRgbaTransparentEdges(img.data(), kW, kH, 1);
+    EXPECT_GT(filled, 0U);
+
+    // Center (1,1): N weight = 2*200=400, E weight = 2*200=400, NW weight = 1*20=20; total = 820.
+    // Expected R = round(255*400/820) = 124, G = round(255*400/820) = 124, B = round(255*20/820) = 6.
+    const size_t mid = (1 * kW + 1) * 4U;
+    EXPECT_EQ(img[mid + 0], 124);
+    EXPECT_EQ(img[mid + 1], 124);
+    EXPECT_EQ(img[mid + 2], 6);
+    EXPECT_EQ(img[mid + 3], 0);
+}
+
+TEST(GlesTexturePreprocessTest, HandlesDegenerateEdgeCasesSafely) {
+    EXPECT_EQ(DilateRgbaTransparentEdges(nullptr, 4, 4, 2), 0U);
+    EXPECT_FALSE(HasDilatableTransparentEdge(nullptr, 4, 4));
+
+    std::vector<uint8_t> opaque(4 * 4 * 4, 255);
+    EXPECT_FALSE(HasDilatableTransparentEdge(opaque.data(), 4, 4));
+    EXPECT_EQ(DilateRgbaTransparentEdges(opaque.data(), 4, 4, 2), 0U);
+
+    std::vector<uint8_t> empty(4 * 4 * 4, 0);
+    EXPECT_FALSE(HasDilatableTransparentEdge(empty.data(), 4, 4));
+    EXPECT_EQ(DilateRgbaTransparentEdges(empty.data(), 4, 4, 2), 0U);
+
+    EXPECT_EQ(DilateRgbaTransparentEdges(empty.data(), 0, 4, 2), 0U);
+    EXPECT_EQ(DilateRgbaTransparentEdges(empty.data(), 4, -1, 2), 0U);
+    EXPECT_EQ(DilateRgbaTransparentEdges(empty.data(), 4, 4, 0), 0U);
+}
+
+TEST(GlesStateMachineTest, TracksContentBoundsAndResetsOnReallocOrDelete) {
+    GlesStateMachine state;
+    state.BindTexture(gl_const::kTexture2D, 11);
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 2048, 1024, gl_const::kRgba);
+
+    TextureMetadata meta = state.ActiveTextureMetadata(gl_const::kTexture2D);
+    EXPECT_EQ(meta.width, 2048);
+    EXPECT_EQ(meta.height, 1024);
+    EXPECT_EQ(meta.contentWidth, 2048);
+    EXPECT_EQ(meta.contentHeight, 1024);
+    EXPECT_EQ(meta.subImageUpdateCount, 0U);
+
+    // Initial origin upload refines active content bounds (non-POT asset in POT texture).
+    state.TexSubImage2D(gl_const::kTexture2D, 0, 0, 0, 1200, 640);
+    meta = state.ActiveTextureMetadata(gl_const::kTexture2D);
+    EXPECT_EQ(meta.contentWidth, 1200);
+    EXPECT_EQ(meta.contentHeight, 640);
+    EXPECT_EQ(meta.subImageUpdateCount, 1U);
+
+    // Subsequent sub-image updates do not shrink content bounds and increment update count.
+    state.TexSubImage2D(gl_const::kTexture2D, 0, 10, 10, 64, 64);
+    meta = state.ActiveTextureMetadata(gl_const::kTexture2D);
+    EXPECT_EQ(meta.contentWidth, 1200);
+    EXPECT_EQ(meta.contentHeight, 640);
+    EXPECT_EQ(meta.subImageUpdateCount, 2U);
+
+    // Reallocation resets bounds and update count.
+    state.TexImage2D(gl_const::kTexture2D, 0, gl_const::kRgba, 512, 512, gl_const::kRgba);
+    meta = state.ActiveTextureMetadata(gl_const::kTexture2D);
+    EXPECT_EQ(meta.width, 512);
+    EXPECT_EQ(meta.height, 512);
+    EXPECT_EQ(meta.contentWidth, 512);
+    EXPECT_EQ(meta.contentHeight, 512);
+    EXPECT_EQ(meta.subImageUpdateCount, 0U);
+
+    // DeleteTextures clears metadata and unbinds.
+    const uint32_t delId = 11;
+    state.DeleteTextures(1, &delId);
+    meta = state.ActiveTextureMetadata(gl_const::kTexture2D);
+    EXPECT_EQ(meta.width, 0);
+    EXPECT_EQ(meta.height, 0);
+    EXPECT_EQ(meta.format, 0U);
+}
+
+TEST(GlesFilterPolicyTest, ResolvesStaticAtlasAdaptiveSamplingOnlyInEs3Fsr) {
+    const TextureMetadata staticRgba{512, 512, 512, 512, gl_const::kRgba, 1};
+    const TextureMetadata directRgba{1024, 1024, 1024, 1024, gl_const::kRgba, 0};
+    const TextureMetadata dynamicRgba{512, 512, 512, 512, gl_const::kRgba, 2};
+    const TextureMetadata staticRgb{512, 512, 512, 512, gl_const::kRgb, 1};
+    const TextureMetadata alphaFont{2048, 1024, 2048, 1024, gl_const::kAlpha, 1};
+    const TextureMetadata tinyTint{1, 1, 1, 1, gl_const::kRgba, 0};
+    const TextureMetadata tinyTintInPot{4, 4, 1, 1, gl_const::kRgba, 1};
+    const TextureScale magScale{2.0f, 2.0f};
+    const TextureScale mixedScale{0.5f, 1.5f};
+    const TextureScale minScale{0.5f, 0.8f};
+    const TextureScale oneToOne{1.0f, 1.0f};
+
+    // Static RGBA atlases magnified under ES 3.0 FSR mode get adaptive sampling.
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, staticRgba, magScale),
+        TextureSamplePath::kStaticAtlasAdaptive);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, directRgba, magScale),
+        TextureSamplePath::kStaticAtlasAdaptive);
+
+    // GL_ALPHA fonts, 1x1 tint, GL_LINEAR mode, and <=1x draws stay strictly GL_LINEAR.
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, true, alphaFont, magScale),
+        TextureSamplePath::kLinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, alphaFont, magScale),
+        TextureSamplePath::kLinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, tinyTint, magScale),
+        TextureSamplePath::kLinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, tinyTintInPot, magScale),
+        TextureSamplePath::kLinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kLinear, 3, false, staticRgba, magScale),
+        TextureSamplePath::kLinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, staticRgba, minScale),
+        TextureSamplePath::kLinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, staticRgba, oneToOne),
+        TextureSamplePath::kLinear);
+
+    // Mixed min/mag axis degrades to per-axis Sharp-Bilinear instead of 4x4 Catmull-Rom.
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, staticRgba, mixedScale),
+        TextureSamplePath::kSharpBilinear);
+
+    // Dynamic RGBA, GL_RGB, ES 2.0 fallback, MMPX, and Sharp-Bilinear stay on Sharp-Bilinear.
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, dynamicRgba, magScale),
+        TextureSamplePath::kSharpBilinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 3, false, staticRgb, magScale),
+        TextureSamplePath::kSharpBilinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kFsr, 2, false, staticRgba, magScale),
+        TextureSamplePath::kSharpBilinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kMmpx, 3, false, staticRgba, magScale),
+        TextureSamplePath::kSharpBilinear);
+    EXPECT_EQ(
+        ResolveTextureSamplePath(TextureFilterMode::kSharpBilinear, 3, false, staticRgba, magScale),
+        TextureSamplePath::kSharpBilinear);
+}
+
+TEST(GlesFilterPolicyTest, ClampsStaticAtlasSharpnessAndGuardsNonFiniteValues) {
+    EXPECT_FLOAT_EQ(ClampStaticAtlasSharpness(0.0f), 0.0f);
+    EXPECT_FLOAT_EQ(ClampStaticAtlasSharpness(0.25f), 0.25f);
+    EXPECT_FLOAT_EQ(ClampStaticAtlasSharpness(0.75f), 0.75f);
+    EXPECT_FLOAT_EQ(ClampStaticAtlasSharpness(1.0f), 1.0f);
+    EXPECT_FLOAT_EQ(ClampStaticAtlasSharpness(-0.5f), 0.0f);
+    EXPECT_FLOAT_EQ(ClampStaticAtlasSharpness(2.5f), 1.0f);
+    EXPECT_FLOAT_EQ(
+        ClampStaticAtlasSharpness(std::numeric_limits<float>::quiet_NaN()),
+        kDefaultStaticAtlasSharpness);
+    EXPECT_FLOAT_EQ(
+        ClampStaticAtlasSharpness(std::numeric_limits<float>::infinity()),
+        kDefaultStaticAtlasSharpness);
+    EXPECT_FLOAT_EQ(
+        ClampStaticAtlasSharpness(-std::numeric_limits<float>::infinity()),
+        kDefaultStaticAtlasSharpness);
 }
 
 } // namespace

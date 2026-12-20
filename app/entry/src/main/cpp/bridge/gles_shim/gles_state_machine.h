@@ -37,6 +37,11 @@ struct VertexArrayDesc {
 struct TextureMetadata {
     int32_t width = 0;
     int32_t height = 0;
+    // Active uploaded content bounds within POT texture (defaults to width/height
+    // on TexImage2D; refined on initial origin TexSubImage2D so shaders never
+    // read uninitialized POT padding).
+    int32_t contentWidth = 0;
+    int32_t contentHeight = 0;
     uint32_t format = 0;
     uint32_t subImageUpdateCount = 0;
 };
@@ -120,6 +125,31 @@ bool IsValidTextureFilterMode(int32_t rawMode);
 TextureFilterMode ClampTextureFilterMode(int32_t rawMode);
 TextureFilterMode ResolveEffectiveFilterMode(TextureFilterMode requested, int32_t glesMajorVersion);
 const char* TextureFilterModeName(TextureFilterMode mode);
+
+// Per-texture fragment shader sampling path selected at draw time.
+enum class TextureSamplePath : int32_t {
+    kLinear = 0,              // Raw GL_LINEAR (GL_ALPHA fonts, GL_LINEAR mode, 1x1 tint, <=1x)
+    kSharpBilinear = 1,       // Sharp-Bilinear magnification shader
+    kStaticAtlasAdaptive = 2, // ES 3.0 FSR mode: alpha-safe Catmull-Rom + mild CAS for static RGBA
+};
+
+// Default static-atlas 5-tap CAS sharpness in [0.0, 1.0].
+constexpr float kDefaultStaticAtlasSharpness = 0.25f;
+
+// Clamps static-atlas CAS sharpness to [0.0, 1.0] (non-finite values revert to default).
+float ClampStaticAtlasSharpness(float raw);
+
+// Selects the shader sampling path for a texture unit.
+// Strictly preserves GL_ALPHA vector fonts on raw GL_LINEAR, 1x1 tint textures
+// and minified/1:1 draws on raw GL_LINEAR, and routes only magnified static
+// GL_RGBA atlases (subImageUpdateCount <= 1) to kStaticAtlasAdaptive under ES 3.0
+// FSR 1.0 mode.
+TextureSamplePath ResolveTextureSamplePath(
+    TextureFilterMode effectiveMode,
+    int32_t glesMajorVersion,
+    bool isAlpha,
+    const TextureMetadata& meta,
+    TextureScale scale);
 
 // Offscreen FBO dimensions and dynamic rebuild helpers (zero GL dependencies).
 struct FboDimensions {
@@ -252,6 +282,14 @@ public:
         int32_t height,
         uint32_t format);
     void TexSubImage2D(uint32_t target, int32_t level);
+    void TexSubImage2D(
+        uint32_t target,
+        int32_t level,
+        int32_t xoffset,
+        int32_t yoffset,
+        int32_t width,
+        int32_t height);
+    TextureMetadata ActiveTextureMetadata(uint32_t target) const;
     void DeleteTextures(size_t count, const uint32_t* textures);
     void Viewport(int32_t x, int32_t y, int32_t width, int32_t height);
     void Scissor(

@@ -346,6 +346,43 @@ const char* TextureFilterModeName(TextureFilterMode mode) {
     }
 }
 
+float ClampStaticAtlasSharpness(float raw) {
+    if (!std::isfinite(raw)) {
+        return kDefaultStaticAtlasSharpness;
+    }
+    return std::clamp(raw, 0.0f, 1.0f);
+}
+
+TextureSamplePath ResolveTextureSamplePath(
+    TextureFilterMode effectiveMode,
+    int32_t glesMajorVersion,
+    bool isAlpha,
+    const TextureMetadata& meta,
+    TextureScale scale) {
+    if (isAlpha || meta.format == gl_const::kAlpha) {
+        return TextureSamplePath::kLinear;
+    }
+    if (effectiveMode == TextureFilterMode::kLinear) {
+        return TextureSamplePath::kLinear;
+    }
+    const int32_t effW = (meta.contentWidth > 0) ? meta.contentWidth : meta.width;
+    const int32_t effH = (meta.contentHeight > 0) ? meta.contentHeight : meta.height;
+    if (effW <= 1 || effH <= 1) {
+        return TextureSamplePath::kLinear;
+    }
+    if (scale.x <= 1.0f && scale.y <= 1.0f) {
+        return TextureSamplePath::kLinear;
+    }
+    if (glesMajorVersion >= 3 &&
+        effectiveMode == TextureFilterMode::kFsr &&
+        meta.format == gl_const::kRgba &&
+        meta.subImageUpdateCount <= 1 &&
+        scale.x > 1.0f && scale.y > 1.0f) {
+        return TextureSamplePath::kStaticAtlasAdaptive;
+    }
+    return TextureSamplePath::kSharpBilinear;
+}
+
 FboDimensions ComputeMmpxFboSize(
     int32_t srcTexWidth,
     int32_t srcTexHeight,
@@ -993,6 +1030,8 @@ void GlesStateMachine::TexImage2D(
         TextureMetadata meta;
         meta.width = std::max<int32_t>(0, width);
         meta.height = std::max<int32_t>(0, height);
+        meta.contentWidth = meta.width;
+        meta.contentHeight = meta.height;
         meta.format = format;
         meta.subImageUpdateCount = 0;
         textureMetadata_[texId] = meta;
@@ -1000,6 +1039,16 @@ void GlesStateMachine::TexImage2D(
 }
 
 void GlesStateMachine::TexSubImage2D(uint32_t target, int32_t level) {
+    TexSubImage2D(target, level, 0, 0, 0, 0);
+}
+
+void GlesStateMachine::TexSubImage2D(
+    uint32_t target,
+    int32_t level,
+    int32_t xoffset,
+    int32_t yoffset,
+    int32_t width,
+    int32_t height) {
     if (target != gl_const::kTexture2D || level != 0) {
         return;
     }
@@ -1008,10 +1057,31 @@ void GlesStateMachine::TexSubImage2D(uint32_t target, int32_t level) {
         return;
     }
     auto it = textureMetadata_.find(texId);
-    if (it != textureMetadata_.end() &&
-        it->second.subImageUpdateCount < std::numeric_limits<uint32_t>::max()) {
+    if (it == textureMetadata_.end()) {
+        return;
+    }
+    if (it->second.subImageUpdateCount == 0 &&
+        xoffset == 0 && yoffset == 0 &&
+        width > 0 && height > 0 &&
+        width <= it->second.width && height <= it->second.height) {
+        it->second.contentWidth = width;
+        it->second.contentHeight = height;
+    }
+    if (it->second.subImageUpdateCount < std::numeric_limits<uint32_t>::max()) {
         ++it->second.subImageUpdateCount;
     }
+}
+
+TextureMetadata GlesStateMachine::ActiveTextureMetadata(uint32_t target) const {
+    if (target != gl_const::kTexture2D) {
+        return TextureMetadata{};
+    }
+    const uint32_t texId = boundTextures_[activeTextureUnit_];
+    if (texId == 0) {
+        return TextureMetadata{};
+    }
+    auto it = textureMetadata_.find(texId);
+    return (it != textureMetadata_.end()) ? it->second : TextureMetadata{};
 }
 
 void GlesStateMachine::DeleteTextures(size_t count, const uint32_t* textures) {

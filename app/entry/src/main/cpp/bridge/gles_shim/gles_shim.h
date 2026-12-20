@@ -40,6 +40,11 @@ void SetTextureFilterMode(TextureFilterMode mode);
 TextureFilterMode GetTextureFilterMode();
 TextureFilterMode GetEffectiveTextureFilterMode();
 
+// Runtime static-atlas 5-tap CAS sharpening strength in [0.0, 1.0].
+// Effective when ES 3.0 FSR 1.0 mode samples static GL_RGBA atlases.
+void SetStaticAtlasSharpness(float sharpness);
+float GetStaticAtlasSharpness();
+
 // Backwards-compatible wrappers mapped onto TextureFilterMode.
 void SetSharpBilinearEnabled(bool enabled);
 bool IsSharpBilinearEnabled();

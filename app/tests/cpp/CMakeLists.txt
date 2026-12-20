@@ -14,6 +14,7 @@ add_library(inotia4_core STATIC
     "${INOTIA4_CPP_ROOT}/bridge/loader/symbol_router.cpp"
     "${INOTIA4_CPP_ROOT}/bridge/bionic_compat/bionic_compat_core.cpp"
     "${INOTIA4_CPP_ROOT}/bridge/gles_shim/gles_state_machine.cpp"
+    "${INOTIA4_CPP_ROOT}/bridge/gles_shim/gles_texture_preprocess.cpp"
     "${INOTIA4_CPP_ROOT}/bridge/jni_bridge/jni_inventory.cpp"
     "${INOTIA4_CPP_ROOT}/bridge/jni_bridge/jni_runtime.cpp"
     "${INOTIA4_CPP_ROOT}/bridge/jni_bridge/jni_entry_wrappers.cpp"

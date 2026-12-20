@@ -1,6 +1,7 @@
 import { AbilityConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
+import BuildProfile from 'entry/BuildProfile';
 import inotia4Shell from 'libinotia4_shell.so';
 import {
   AvoidAreaLike,
@@ -186,6 +187,13 @@ export default class EntryAbility extends UIAbility {
         win.setWindowSystemBarEnable([]).catch(() => {
           hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to hide system bars');
         });
+        if (BuildProfile.DEBUG) {
+          win.setWindowKeepScreenOn(true).then(() => {
+            hilog.info(HILOG_DOMAIN, HILOG_TAG, 'Debug mode: keepScreenOn enabled');
+          }).catch(() => {
+            hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to enable keepScreenOn');
+          });
+        }
         this.refreshWindowSafeInsets(win);
         try {
           win.on('avoidAreaChange', this.avoidAreaListener);
@@ -207,6 +215,11 @@ export default class EntryAbility extends UIAbility {
   onWindowStageDestroy(): void {
     hilog.info(HILOG_DOMAIN, HILOG_TAG, 'EntryAbility onWindowStageDestroy');
     if (this.mainWindow !== undefined) {
+      if (BuildProfile.DEBUG) {
+        this.mainWindow.setWindowKeepScreenOn(false).catch(() => {
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to disable keepScreenOn');
+        });
+      }
       try {
         this.mainWindow.off('avoidAreaChange', this.avoidAreaListener);
       } catch {

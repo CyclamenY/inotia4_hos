@@ -84,6 +84,8 @@ struct Index {
   @State effectiveFilterMode: number = inotia4Shell.getEffectiveTextureFilterMode();
   @State glesStatusText: string = 'GLES: init';
   @State filterStatusText: string = 'Filter: FSR 1.0';
+  @State uiSharpnessPercent: number = Math.round(inotia4Shell.getStaticAtlasSharpness() * 100);
+  @State uiSharpnessText: string = `UI CAS: ${inotia4Shell.getStaticAtlasSharpness().toFixed(2)}`;
   @State showDisclaimer: boolean = true;
   @State showInputModal: boolean = false;
   @State inputRequestId: number = 0;
@@ -210,6 +212,17 @@ struct Index {
     } else {
       this.filterStatusText = `Filter: ${effLabel}`;
     }
+    const sharp: number = inotia4Shell.getStaticAtlasSharpness();
+    this.uiSharpnessPercent = Math.round(sharp * 100);
+    this.uiSharpnessText = `UI CAS: ${(this.uiSharpnessPercent / 100).toFixed(2)}`;
+  }
+
+  private updateUiSharpness(rawPercent: number): void {
+    const clampedPct: number = Math.max(0, Math.min(100, Math.round(rawPercent)));
+    this.uiSharpnessPercent = clampedPct;
+    const normalized: number = clampedPct / 100;
+    this.uiSharpnessText = `UI CAS: ${normalized.toFixed(2)}`;
+    inotia4Shell.setStaticAtlasSharpness(normalized);
   }
 
   private refreshRuntimeStatus(): void {
@@ -471,6 +484,34 @@ struct Index {
                   })
               }
             }
+            Row({ space: 8 }) {
+              Text(this.uiSharpnessText)
+                .fontSize(11)
+                .fontColor('#D0D5DD')
+                .width(78)
+              Slider({
+                value: this.uiSharpnessPercent,
+                min: 0,
+                max: 100,
+                step: 1,
+                style: SliderStyle.OutSet
+              })
+                .width(156)
+                .selectedColor('#1570EF')
+                .trackColor('#344054')
+                .blockColor('#FFFFFF')
+                .onChange((value: number, _mode: SliderChangeMode) => {
+                  this.updateUiSharpness(value);
+                })
+              Button('0.25')
+                .fontSize(10)
+                .height(24)
+                .backgroundColor('#344054')
+                .onClick(() => {
+                  this.updateUiSharpness(25);
+                })
+            }
+            .alignItems(VerticalAlign.Center)
             Row({ space: 8 }) {
               Button('Refresh')
                 .fontSize(12)

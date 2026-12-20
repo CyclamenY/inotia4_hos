@@ -13,6 +13,8 @@ declare namespace inotia4Shell {
   export const getTextureFilterMode: () => number;
   export const getEffectiveTextureFilterMode: () => number;
   export const getGlesMajorVersion: () => number;
+  export const setStaticAtlasSharpness: (sharpness: number) => void;
+  export const getStaticAtlasSharpness: () => number;
   export const pollTextInputRequest: () => string;
   export const submitTextInputResult: (requestId: number, confirmed: boolean, text: string) => boolean;
   export const setSafeInsets: (left: number, top: number, right: number, bottom: number) => void;
