@@ -17,9 +17,15 @@ struct ControlRect {
     int64_t height = 0;
 };
 
+enum class PlayControlLayoutPreset : int32_t {
+    kOffset = 0,
+    kGenshinArc = 1,
+};
+
 struct PlayControlOffsets {
     float sideRatio = 0.0f;  // [0, 0.25] fraction of logical screen width moved inward
     float liftRatio = 0.0f;  // [0, 0.30] fraction of logical screen height moved upward
+    PlayControlLayoutPreset preset = PlayControlLayoutPreset::kOffset;
 };
 
 inline constexpr float kMaxPlayControlSideRatio = 0.25f;
@@ -74,6 +80,14 @@ private:
     };
 
     bool ApplyToControl(void* obj, int64_t dx, int64_t dy, uint64_t generation);
+    bool ApplyToControlCenter(
+        void* obj,
+        int64_t targetCenterX,
+        int64_t targetCenterY,
+        int screenW,
+        int screenH,
+        uint64_t generation);
+    ControlRect ResolveBaseRect(void* obj, const ControlRect& cur) const;
     void PruneStaleEntries(uint64_t generation);
 
     PlayControlApi api_{};

@@ -1,10 +1,42 @@
 #include "runtime/play_control_layout.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <vector>
 
 namespace inotia4::runtime {
 namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+// Genshin-referenced ergonomic layout (normalized against 2848x1320 real device reference):
+//   - Left D-pad center: u=0.195, v=0.755
+//   - Right Attack button center: u=0.793, v=0.660 (slightly lifted for bottom J-arc clearance)
+//   - 6 shortcut slots (IDs 8..13) on an elliptical J-arc under/right of Attack
+//   - Swap button (ID 7) placed above the upper end of the arc
+constexpr double kArcDpadCenterU = 0.195;
+constexpr double kArcDpadCenterV = 0.755;
+constexpr double kArcAttackCenterU = 0.793;
+constexpr double kArcAttackCenterV = 0.660;
+constexpr double kArcRadiusXHeightRatio = 0.305;
+constexpr double kArcRadiusYHeightRatio = 0.250;
+constexpr std::array<double, 6> kArcSlotAnglesDeg = {
+    132.0, 99.0, 66.0, 33.0, 0.0, -33.0
+};
+constexpr double kArcSwapOffsetXHeightRatio = 0.040;
+constexpr double kArcSwapOffsetYHeightRatio = -0.170;
+constexpr int64_t kArcEdgePadding = 4;
+
+int64_t ClampCenter(int64_t center, int64_t dim, int screenDim) {
+    const int64_t half = dim / 2;
+    const int64_t minCenter = half + kArcEdgePadding;
+    const int64_t maxCenter = static_cast<int64_t>(screenDim) - half - kArcEdgePadding;
+    if (minCenter > maxCenter) {
+        return static_cast<int64_t>(screenDim) / 2;
+    }
+    return std::clamp(center, minCenter, maxCenter);
+}
 
 float ClampFiniteRatio(float value, float maxValue) {
     if (!std::isfinite(value) || value <= 0.0f) {
@@ -43,9 +75,13 @@ Fn LookupFn(const bridge::jni_bridge::SymbolLookupFn& lookup, const char* symbol
 } // namespace
 
 PlayControlOffsets ClampPlayControlOffsets(const PlayControlOffsets& offsets) {
+    const auto preset = (offsets.preset == PlayControlLayoutPreset::kGenshinArc)
+                            ? PlayControlLayoutPreset::kGenshinArc
+                            : PlayControlLayoutPreset::kOffset;
     return PlayControlOffsets{
         ClampFiniteRatio(offsets.sideRatio, kMaxPlayControlSideRatio),
         ClampFiniteRatio(offsets.liftRatio, kMaxPlayControlLiftRatio),
+        preset,
     };
 }
 
@@ -98,6 +134,23 @@ void PlayControlLayoutApplier::Reset() {
     generation_ = 0;
 }
 
+ControlRect PlayControlLayoutApplier::ResolveBaseRect(
+    void* obj,
+    const ControlRect& cur) const {
+    auto it = applied_.find(obj);
+    if (it != applied_.end() &&
+        it->second.lastX == cur.x &&
+        it->second.lastY == cur.y) {
+        return ControlRect{
+            cur.x - it->second.lastDx,
+            cur.y - it->second.lastDy,
+            cur.width,
+            cur.height,
+        };
+    }
+    return cur;
+}
+
 bool PlayControlLayoutApplier::ApplyToControl(
     void* obj,
     int64_t dx,
@@ -108,22 +161,38 @@ bool PlayControlLayoutApplier::ApplyToControl(
         return false;
     }
 
-    int64_t baseX = cur.x;
-    int64_t baseY = cur.y;
-    auto it = applied_.find(obj);
-    if (it != applied_.end() &&
-        it->second.lastX == cur.x &&
-        it->second.lastY == cur.y) {
-        baseX = cur.x - it->second.lastDx;
-        baseY = cur.y - it->second.lastDy;
-    }
-
-    const int64_t targetX = baseX + dx;
-    const int64_t targetY = baseY + dy;
+    const ControlRect base = ResolveBaseRect(obj, cur);
+    const int64_t targetX = base.x + dx;
+    const int64_t targetY = base.y + dy;
     if (targetX != cur.x || targetY != cur.y) {
         api_.setRect(obj, targetX, targetY, cur.width, cur.height);
     }
 
+    applied_[obj] = AppliedEntry{targetX, targetY, dx, dy, generation};
+    return true;
+}
+
+bool PlayControlLayoutApplier::ApplyToControlCenter(
+    void* obj,
+    int64_t targetCenterX,
+    int64_t targetCenterY,
+    int screenW,
+    int screenH,
+    uint64_t generation) {
+    const ControlRect cur = api_.getRelativeRect(obj);
+    if (cur.width <= 0 || cur.height <= 0) {
+        return false;
+    }
+    const ControlRect base = ResolveBaseRect(obj, cur);
+    const int64_t clampedX = ClampCenter(targetCenterX, cur.width, screenW);
+    const int64_t clampedY = ClampCenter(targetCenterY, cur.height, screenH);
+    const int64_t targetX = clampedX - cur.width / 2;
+    const int64_t targetY = clampedY - cur.height / 2;
+    const int64_t dx = targetX - base.x;
+    const int64_t dy = targetY - base.y;
+    if (targetX != cur.x || targetY != cur.y) {
+        api_.setRect(obj, targetX, targetY, cur.width, cur.height);
+    }
     applied_[obj] = AppliedEntry{targetX, targetY, dx, dy, generation};
     return true;
 }
@@ -145,7 +214,10 @@ size_t PlayControlLayoutApplier::Apply(const PlayControlOffsets& offsets) {
 
     const PlayControlOffsets clamped = ClampPlayControlOffsets(offsets);
     // Avoid touching any game control when offsets are zero and nothing was previously shifted.
-    if (clamped.sideRatio == 0.0f && clamped.liftRatio == 0.0f && applied_.empty()) {
+    if (clamped.preset == PlayControlLayoutPreset::kOffset &&
+        clamped.sideRatio == 0.0f &&
+        clamped.liftRatio == 0.0f &&
+        applied_.empty()) {
         return 0;
     }
 
@@ -155,10 +227,105 @@ size_t PlayControlLayoutApplier::Apply(const PlayControlOffsets& offsets) {
         return 0;
     }
 
-    const int64_t sideShift = static_cast<int64_t>(std::llround(screenW * clamped.sideRatio));
-    const int64_t liftShift = static_cast<int64_t>(std::llround(screenH * clamped.liftRatio));
     const uint64_t gen = ++generation_;
     size_t updatedCount = 0;
+
+    if (clamped.preset == PlayControlLayoutPreset::kGenshinArc) {
+        void* vkRoot = api_.getVirtualKeyRoot();
+        void* uiRoot = api_.getUiRoot();
+        std::vector<void*> dpadGroup;
+        void* dpadMain = nullptr;
+        void* attackBtn = nullptr;
+        if (vkRoot != nullptr) {
+            const int count = api_.getCount(vkRoot);
+            for (int i = 0; i < count; ++i) {
+                void* child = api_.getChild(vkRoot, i);
+                if (child == nullptr) {
+                    continue;
+                }
+                const int64_t id = api_.getId(child);
+                if (IsLeftDpadVirtualKeyId(id)) {
+                    dpadGroup.push_back(child);
+                    if (id == 21) {
+                        dpadMain = child;
+                    }
+                } else if (IsRightActionVirtualKeyId(id)) {
+                    attackBtn = child;
+                }
+            }
+        }
+
+        if (dpadMain != nullptr) {
+            const ControlRect cur = api_.getRelativeRect(dpadMain);
+            if (cur.width > 0 && cur.height > 0) {
+                const ControlRect base = ResolveBaseRect(dpadMain, cur);
+                const int64_t targetCenterX = ClampCenter(
+                    static_cast<int64_t>(std::llround(screenW * kArcDpadCenterU)),
+                    cur.width,
+                    screenW);
+                const int64_t targetCenterY = ClampCenter(
+                    static_cast<int64_t>(std::llround(screenH * kArcDpadCenterV)),
+                    cur.height,
+                    screenH);
+                const int64_t dpadDx = (targetCenterX - cur.width / 2) - base.x;
+                const int64_t dpadDy = (targetCenterY - cur.height / 2) - base.y;
+                for (void* obj : dpadGroup) {
+                    if (ApplyToControl(obj, dpadDx, dpadDy, gen)) {
+                        ++updatedCount;
+                    }
+                }
+            }
+        }
+
+        const int64_t atkCenterX =
+            static_cast<int64_t>(std::llround(screenW * kArcAttackCenterU));
+        const int64_t atkCenterY =
+            static_cast<int64_t>(std::llround(screenH * kArcAttackCenterV));
+        if (attackBtn != nullptr &&
+            ApplyToControlCenter(attackBtn, atkCenterX, atkCenterY, screenW, screenH, gen)) {
+            ++updatedCount;
+        }
+
+        const double rx = static_cast<double>(screenH) * kArcRadiusXHeightRatio;
+        const double ry = static_cast<double>(screenH) * kArcRadiusYHeightRatio;
+        const double upperRad = kArcSlotAnglesDeg.back() * kPi / 180.0;
+        const int64_t upperSlotX = atkCenterX + static_cast<int64_t>(std::llround(rx * std::cos(upperRad)));
+        const int64_t upperSlotY = atkCenterY + static_cast<int64_t>(std::llround(ry * std::sin(upperRad)));
+
+        if (uiRoot != nullptr) {
+            const int count = api_.getCount(uiRoot);
+            for (int i = 0; i < count; ++i) {
+                void* child = api_.getChild(uiRoot, i);
+                if (child == nullptr) {
+                    continue;
+                }
+                const int64_t id = api_.getId(child);
+                if (id >= 8 && id <= 13) {
+                    const size_t slotIdx = static_cast<size_t>(id - 8);
+                    const double rad = kArcSlotAnglesDeg[slotIdx] * kPi / 180.0;
+                    const int64_t cx = atkCenterX + static_cast<int64_t>(std::llround(rx * std::cos(rad)));
+                    const int64_t cy = atkCenterY + static_cast<int64_t>(std::llround(ry * std::sin(rad)));
+                    if (ApplyToControlCenter(child, cx, cy, screenW, screenH, gen)) {
+                        ++updatedCount;
+                    }
+                } else if (id == 7) {
+                    const int64_t swapX = upperSlotX +
+                        static_cast<int64_t>(std::llround(screenH * kArcSwapOffsetXHeightRatio));
+                    const int64_t swapY = upperSlotY +
+                        static_cast<int64_t>(std::llround(screenH * kArcSwapOffsetYHeightRatio));
+                    if (ApplyToControlCenter(child, swapX, swapY, screenW, screenH, gen)) {
+                        ++updatedCount;
+                    }
+                }
+            }
+        }
+
+        PruneStaleEntries(gen);
+        return updatedCount;
+    }
+
+    const int64_t sideShift = static_cast<int64_t>(std::llround(screenW * clamped.sideRatio));
+    const int64_t liftShift = static_cast<int64_t>(std::llround(screenH * clamped.liftRatio));
 
     auto visitRoot = [&](void* root, bool isVirtualKeyRoot) {
         if (root == nullptr) {

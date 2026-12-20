@@ -11,7 +11,7 @@ import {
   computeGameControlSideRatio,
   computeSafeInsetsFromAvoidArea,
   DISCLAIMER_DISMISSED_EVENT,
-  GAME_INSET_16_9,
+  GAME_INSET_ARC,
   GAME_INSET_CONFIG_CHANGED_EVENT,
   gameInsetModeLabel,
   mergeSafeInsets,
@@ -129,22 +129,24 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<SafeInsetsPx>('safeInsetsPx', merged);
 
     const storedMode: number | undefined = AppStorage.get<number>('gameInsetMode');
-    const mode: number = storedMode !== undefined ? storedMode : GAME_INSET_16_9;
+    const mode: number = storedMode !== undefined ? storedMode : GAME_INSET_ARC;
     const storedCustomPct: number | undefined = AppStorage.get<number>('gameInsetCustomPct');
     const customPct: number = clampGameInsetPercent(storedCustomPct !== undefined ? storedCustomPct : 0);
     const storedLiftPct: number | undefined = AppStorage.get<number>('gameLiftPct');
     const liftPct: number = clampGameLiftPercent(storedLiftPct !== undefined ? storedLiftPct : 0);
-    const sideRatio: number = computeGameControlSideRatio(
+    const isArcMode: boolean = mode === GAME_INSET_ARC;
+    const sideRatio: number = isArcMode ? 0 : computeGameControlSideRatio(
       this.windowWidthPx,
       this.windowHeightPx,
       mode,
       customPct
     );
-    const liftRatio: number = liftPct / 100;
-    inotia4Shell.setPlayControlOffsets(sideRatio, liftRatio);
+    const liftRatio: number = isArcMode ? 0 : liftPct / 100;
+    inotia4Shell.setPlayControlOffsets(sideRatio, liftRatio, isArcMode ? 1 : 0);
     const sidePctDisplay: number = Math.round(sideRatio * 100);
-    const statusText: string =
-      `Controls: ${gameInsetModeLabel(mode)} (Side=${sidePctDisplay}% Lift=${liftPct}%)`;
+    const statusText: string = isArcMode
+      ? 'Controls: Arc (Genshin-ref)'
+      : `Controls: ${gameInsetModeLabel(mode)} (Side=${sidePctDisplay}% Lift=${liftPct}%)`;
     AppStorage.setOrCreate<string>('gameInsetStatusText', statusText);
     try {
       const defDisplay: display.Display = display.getDefaultDisplaySync();
@@ -226,10 +228,10 @@ export default class EntryAbility extends UIAbility {
     this.hasEnteredBackground = false;
     this.disclaimerDone = false;
     AppStorage.setOrCreate<StagingUiState>(STAGING_UI_STATE_KEY, createDefaultStagingUiState());
-    AppStorage.setOrCreate<number>('gameInsetMode', GAME_INSET_16_9);
+    AppStorage.setOrCreate<number>('gameInsetMode', GAME_INSET_ARC);
     AppStorage.setOrCreate<number>('gameInsetCustomPct', 0);
     AppStorage.setOrCreate<number>('gameLiftPct', 0);
-    AppStorage.setOrCreate<string>('gameInsetStatusText', 'Controls: 16:9 (Side=0% Lift=0%)');
+    AppStorage.setOrCreate<string>('gameInsetStatusText', 'Controls: Arc (Genshin-ref)');
     this.context.eventHub.on(RETRY_STAGING_EVENT, this.retryStagingHandler);
     this.context.eventHub.on(DISCLAIMER_DISMISSED_EVENT, this.disclaimerDismissedHandler);
     this.context.eventHub.on(GAME_INSET_CONFIG_CHANGED_EVENT, this.gameInsetConfigChangedHandler);

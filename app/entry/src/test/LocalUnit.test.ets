@@ -11,6 +11,7 @@ import {
   GAME_INSET_16_10,
   GAME_INSET_16_9,
   GAME_INSET_3_2,
+  GAME_INSET_ARC,
   GAME_INSET_CUSTOM,
   GAME_INSET_OFF,
   gameInsetModeLabel,
@@ -191,6 +192,7 @@ export default function localUnitTest() {
       expect(gameInsetModeLabel(GAME_INSET_16_10)).assertEqual('16:10');
       expect(gameInsetModeLabel(GAME_INSET_3_2)).assertEqual('3:2');
       expect(gameInsetModeLabel(GAME_INSET_CUSTOM)).assertEqual('Custom');
+      expect(gameInsetModeLabel(GAME_INSET_ARC)).assertEqual('Arc');
 
       // Control ratios for Option B ControlObject offsets
       expect(computeGameControlSideRatio(2848, 1320, GAME_INSET_OFF, 0)).assertEqual(0);

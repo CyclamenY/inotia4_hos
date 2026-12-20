@@ -204,4 +204,67 @@ TEST(PlayControlLayoutTest, ClampsInvalidAndOversizedOffsets) {
     EXPECT_FLOAT_EQ(huge.liftRatio, kMaxPlayControlLiftRatio);
 }
 
+TEST(PlayControlLayoutTest, AppliesGenshinArcLayoutAndRestoresOriginal) {
+    FakeTree tree;
+    FakeControl leftMenu{1, {1, 155, 75, 75}};
+    FakeControl swapBtn{7, {1300, 320, 75, 75}};
+    FakeControl slot0{8, {1290, 440, 80, 80}};
+    FakeControl slot1{9, {1200, 460, 80, 80}};
+    FakeControl slot2{10, {1110, 480, 80, 80}};
+    FakeControl slot3{11, {1020, 500, 80, 80}};
+    FakeControl slot4{12, {930, 520, 80, 80}};
+    FakeControl slot5{13, {840, 540, 80, 80}};
+    FakeControl actionBtn{20, {1200, 460, 159, 160}};
+    FakeControl dpadMain{21, {10, 378, 252, 252}};
+    FakeControl dpadZone{30, {177, 450, 70, 90}};
+
+    tree.uiChildren = {&leftMenu, &swapBtn, &slot0, &slot1, &slot2, &slot3, &slot4, &slot5};
+    tree.vkChildren = {&actionBtn, &dpadMain, &dpadZone};
+    g_activeTree = &tree;
+
+    PlayControlLayoutApplier applier;
+    applier.SetApi(MakeFakeApi());
+
+    const size_t updated = applier.Apply(PlayControlOffsets{0.0f, 0.0f, PlayControlLayoutPreset::kGenshinArc});
+    EXPECT_EQ(updated, 10u);
+
+    // Left menu untouched
+    EXPECT_EQ(leftMenu.rect.x, 1);
+    EXPECT_EQ(leftMenu.rect.y, 155);
+
+    // D-pad main center moves near (0.195 * 1381 = 269, 0.755 * 640 = 483)
+    const int64_t dpadCenterX = dpadMain.rect.x + dpadMain.rect.width / 2;
+    const int64_t dpadCenterY = dpadMain.rect.y + dpadMain.rect.height / 2;
+    EXPECT_EQ(dpadCenterX, 269);
+    EXPECT_EQ(dpadCenterY, 483);
+
+    // D-pad directional sub-zone shifts by the exact same delta as dpadMain
+    EXPECT_EQ(dpadZone.rect.x - 177, dpadMain.rect.x - 10);
+    EXPECT_EQ(dpadZone.rect.y - 450, dpadMain.rect.y - 378);
+
+    // Attack button sits lifted & inward at (0.793 * 1381 = 1095, 0.660 * 640 = 422)
+    const int64_t atkCx = actionBtn.rect.x + actionBtn.rect.width / 2;
+    const int64_t atkCy = actionBtn.rect.y + actionBtn.rect.height / 2;
+    EXPECT_EQ(atkCx, 1095);
+    EXPECT_EQ(atkCy, 422);
+
+    // All 6 shortcut slots stay inside screen bounds and curve upward from slot 0 to slot 5
+    EXPECT_LT(slot5.rect.y, slot0.rect.y);
+    EXPECT_GT(slot5.rect.x, slot0.rect.x);
+    EXPECT_LT(swapBtn.rect.y, slot5.rect.y);
+
+    // Switching back to Offset (0, 0) restores exact original coordinates
+    applier.Apply(PlayControlOffsets{0.0f, 0.0f, PlayControlLayoutPreset::kOffset});
+    EXPECT_EQ(dpadMain.rect.x, 10);
+    EXPECT_EQ(dpadMain.rect.y, 378);
+    EXPECT_EQ(dpadZone.rect.x, 177);
+    EXPECT_EQ(dpadZone.rect.y, 450);
+    EXPECT_EQ(actionBtn.rect.x, 1200);
+    EXPECT_EQ(actionBtn.rect.y, 460);
+    EXPECT_EQ(swapBtn.rect.x, 1300);
+    EXPECT_EQ(swapBtn.rect.y, 320);
+
+    g_activeTree = nullptr;
+}
+
 } // namespace inotia4::runtime

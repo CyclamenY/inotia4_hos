@@ -18,6 +18,7 @@ import {
   GAME_INSET_16_10,
   GAME_INSET_16_9,
   GAME_INSET_3_2,
+  GAME_INSET_ARC,
   GAME_INSET_CONFIG_CHANGED_EVENT,
   GAME_INSET_CUSTOM,
   GAME_INSET_CUSTOM_MAX_PERCENT,
@@ -82,8 +83,8 @@ interface NativeExitPrompt {
 @Component
 struct Index {
   @StorageProp('safeInsetsPx') safeInsetsPx: SafeInsetsPx = { left: 0, top: 0, right: 0, bottom: 0 };
-  @StorageProp('gameInsetStatusText') gameInsetStatusText: string = 'Controls: 16:9 (Side=0% Lift=0%)';
-  @StorageProp('gameInsetMode') gameInsetMode: number = GAME_INSET_16_9;
+  @StorageProp('gameInsetStatusText') gameInsetStatusText: string = 'Controls: Arc (Genshin-ref)';
+  @StorageProp('gameInsetMode') gameInsetMode: number = GAME_INSET_ARC;
   @StorageProp('gameInsetCustomPct') gameInsetCustomPct: number = 0;
   @StorageProp('gameLiftPct') gameLiftPct: number = 0;
   @StorageProp('displayDensity') displayDensity: number = 3;
@@ -641,6 +642,23 @@ struct Index {
                   .backgroundColor('#344054')
                   .onClick(() => {
                     this.selectGameInsetMode(GAME_INSET_3_2);
+                  })
+              }
+              if (this.gameInsetMode === GAME_INSET_ARC) {
+                Button('Arc')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_ARC);
+                  })
+              } else {
+                Button('Arc')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_ARC);
                   })
               }
             }

@@ -6,6 +6,7 @@ export const GAME_INSET_16_9: number = 1;
 export const GAME_INSET_16_10: number = 2;
 export const GAME_INSET_3_2: number = 3;
 export const GAME_INSET_CUSTOM: number = 4;
+export const GAME_INSET_ARC: number = 5;
 export const GAME_INSET_CUSTOM_MAX_PERCENT: number = 22;
 export const GAME_LIFT_MAX_PERCENT: number = 25;
 export const GAME_INSET_MAX_SIDE_RATIO: number = 0.25;
@@ -179,6 +180,9 @@ export function gameInsetModeLabel(mode: number): string {
   }
   if (mode === GAME_INSET_CUSTOM) {
     return 'Custom';
+  }
+  if (mode === GAME_INSET_ARC) {
+    return 'Arc';
   }
   return 'Off';
 }

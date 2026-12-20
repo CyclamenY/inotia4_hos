@@ -476,23 +476,31 @@ napi_value SetSafeInsets(napi_env env, napi_callback_info info) {
 }
 
 napi_value SetPlayControlOffsets(napi_env env, napi_callback_info info) {
-    size_t argc = 2;
-    napi_value args[2]{};
+    size_t argc = 3;
+    napi_value args[3]{};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     if (argc < 2) {
         return nullptr;
     }
     double sideRatio = 0.0;
     double liftRatio = 0.0;
+    int32_t presetRaw = 0;
     if (napi_get_value_double(env, args[0], &sideRatio) != napi_ok || !std::isfinite(sideRatio)) {
         sideRatio = 0.0;
     }
     if (napi_get_value_double(env, args[1], &liftRatio) != napi_ok || !std::isfinite(liftRatio)) {
         liftRatio = 0.0;
     }
+    if (argc >= 3) {
+        napi_get_value_int32(env, args[2], &presetRaw);
+    }
+    const auto preset = (presetRaw == static_cast<int32_t>(inotia4::runtime::PlayControlLayoutPreset::kGenshinArc))
+                            ? inotia4::runtime::PlayControlLayoutPreset::kGenshinArc
+                            : inotia4::runtime::PlayControlLayoutPreset::kOffset;
     g_runtimeHost.SetPlayControlOffsets(inotia4::runtime::PlayControlOffsets{
         static_cast<float>(sideRatio),
         static_cast<float>(liftRatio),
+        preset,
     });
     return nullptr;
 }
