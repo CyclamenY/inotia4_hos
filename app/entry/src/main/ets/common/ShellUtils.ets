@@ -7,6 +7,7 @@ export const GAME_INSET_16_10: number = 2;
 export const GAME_INSET_3_2: number = 3;
 export const GAME_INSET_CUSTOM: number = 4;
 export const GAME_INSET_CUSTOM_MAX_PERCENT: number = 22;
+export const GAME_LIFT_MAX_PERCENT: number = 25;
 export const GAME_INSET_MAX_SIDE_RATIO: number = 0.25;
 
 export interface ViewportRect {
@@ -82,6 +83,40 @@ export function clampGameInsetPercent(percent: number): number {
     return 0;
   }
   return Math.min(GAME_INSET_CUSTOM_MAX_PERCENT, Math.round(percent));
+}
+
+export function clampGameLiftPercent(percent: number): number {
+  if (!Number.isFinite(percent) || percent <= 0) {
+    return 0;
+  }
+  return Math.min(GAME_LIFT_MAX_PERCENT, Math.round(percent));
+}
+
+export function computeGameControlSideRatio(
+  surfaceWidth: number,
+  surfaceHeight: number,
+  mode: number,
+  customSidePercent: number = 0
+): number {
+  if (mode === GAME_INSET_OFF ||
+      !Number.isFinite(surfaceWidth) || surfaceWidth <= 0 ||
+      !Number.isFinite(surfaceHeight) || surfaceHeight <= 0) {
+    return 0;
+  }
+  let targetSidePx: number = 0;
+  if (mode === GAME_INSET_16_9) {
+    targetSidePx = computeLetterboxViewport(surfaceWidth, surfaceHeight, 16 / 9).x;
+  } else if (mode === GAME_INSET_16_10) {
+    targetSidePx = computeLetterboxViewport(surfaceWidth, surfaceHeight, 16 / 10).x;
+  } else if (mode === GAME_INSET_3_2) {
+    targetSidePx = computeLetterboxViewport(surfaceWidth, surfaceHeight, 3 / 2).x;
+  } else if (mode === GAME_INSET_CUSTOM) {
+    targetSidePx = Math.round(surfaceWidth * clampGameInsetPercent(customSidePercent) / 100);
+  }
+  if (targetSidePx <= 0) {
+    return 0;
+  }
+  return Math.min(GAME_INSET_MAX_SIDE_RATIO, targetSidePx / surfaceWidth);
 }
 
 export function computeGameSafeInsets(

@@ -1,6 +1,8 @@
 import { describe, expect, it } from '@ohos/hypium';
 import {
   AvoidAreaLike,
+  clampGameLiftPercent,
+  computeGameControlSideRatio,
   computeGameSafeInsets,
   computeLetterboxViewport,
   computeSafeInsetsFromAvoidArea,
@@ -189,6 +191,18 @@ export default function localUnitTest() {
       expect(gameInsetModeLabel(GAME_INSET_16_10)).assertEqual('16:10');
       expect(gameInsetModeLabel(GAME_INSET_3_2)).assertEqual('3:2');
       expect(gameInsetModeLabel(GAME_INSET_CUSTOM)).assertEqual('Custom');
+
+      // Control ratios for Option B ControlObject offsets
+      expect(computeGameControlSideRatio(2848, 1320, GAME_INSET_OFF, 0)).assertEqual(0);
+      expect(Math.round(computeGameControlSideRatio(2848, 1320, GAME_INSET_16_9, 0) * 2848)).assertEqual(250);
+      expect(Math.round(computeGameControlSideRatio(2848, 1320, GAME_INSET_CUSTOM, 12) * 2848)).assertEqual(342);
+      expect(computeGameControlSideRatio(2200, 1650, GAME_INSET_16_9, 0)).assertEqual(0);
+      expect(computeGameControlSideRatio(3200, 1000, GAME_INSET_3_2, 0)).assertEqual(0.25);
+
+      expect(clampGameLiftPercent(-3)).assertEqual(0);
+      expect(clampGameLiftPercent(Number.NaN)).assertEqual(0);
+      expect(clampGameLiftPercent(8.6)).assertEqual(9);
+      expect(clampGameLiftPercent(99)).assertEqual(25);
     });
   });
 }

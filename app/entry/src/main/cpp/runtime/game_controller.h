@@ -20,6 +20,7 @@
 #include "bridge/jni_bridge/platform_hooks.h"
 #include "bridge/jni_bridge/text_input_hooks.h"
 #include "runtime/event_ring_buffer.h"
+#include "runtime/play_control_layout.h"
 
 namespace inotia4::runtime {
 
@@ -99,6 +100,7 @@ public:
     bool ConsumeRenderRequested();
 
     void SetSafeInsets(const SafeInsets& insets);
+    void SetPlayControlOffsets(const PlayControlOffsets& offsets);
     void OnSurfaceChanged(int32_t width, int32_t height);
     void OnSurfaceRecreated(int32_t width, int32_t height);
     void OnPause();
@@ -150,6 +152,8 @@ private:
     std::shared_ptr<bridge::jni_bridge::ExitPromptBridge> exitPromptBridge_;
     std::shared_ptr<bridge::audio::SoundManagerRouter> soundRouter_;
     EventRingBuffer eventQueue_{};
+    PlayControlLayoutApplier playControlLayout_{};
+    PlayControlOffsets playControlOffsets_{};
 
     bridge::jni_bridge::jobject fontBufGlobal_ = nullptr;
     bridge::jni_bridge::jobject metaBufGlobal_ = nullptr;

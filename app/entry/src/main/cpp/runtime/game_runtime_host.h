@@ -54,6 +54,7 @@ public:
 
     // Thread-safe accessors called from the ArkTS main thread via NAPI.
     void SetSafeInsets(const SafeInsets& insets);
+    void SetPlayControlOffsets(const PlayControlOffsets& offsets);
     bool PushBackKeyEvent();
     bridge::jni_bridge::TextInputRequestSnapshot CurrentTextInputRequest() const;
     bool SubmitTextInputResult(uint64_t requestId, bool confirmed, std::string_view utf8Text);
@@ -67,6 +68,8 @@ private:
     std::string lastError_;
     SafeInsets pendingSafeInsets_{};
     bool pendingSafeInsetsDirty_ = false;
+    PlayControlOffsets pendingPlayControlOffsets_{};
+    bool pendingPlayControlOffsetsDirty_ = false;
     bool loaded_ = false;
     bool surfaceLostSinceBoot_ = false;
 

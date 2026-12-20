@@ -7,7 +7,8 @@ import {
   AvoidAreaLike,
   AvoidRectLike,
   clampGameInsetPercent,
-  computeGameSafeInsets,
+  clampGameLiftPercent,
+  computeGameControlSideRatio,
   computeSafeInsetsFromAvoidArea,
   DISCLAIMER_DISMISSED_EVENT,
   GAME_INSET_16_9,
@@ -122,27 +123,28 @@ export default class EntryAbility extends UIAbility {
       mergeSafeInsets(this.cutoutInsets, this.systemInsets),
       this.navIndicatorInsets
     );
+    // Keep nativeSetSafeInsets at pure physical system avoid areas so hardcoded
+    // cutscene/menu buttons (e.g. SKIP in EVTSYSTEMPorting_Draw) never desync hitboxes.
+    inotia4Shell.setSafeInsets(merged.left, merged.top, merged.right, merged.bottom);
+    AppStorage.setOrCreate<SafeInsetsPx>('safeInsetsPx', merged);
+
     const storedMode: number | undefined = AppStorage.get<number>('gameInsetMode');
     const mode: number = storedMode !== undefined ? storedMode : GAME_INSET_16_9;
     const storedCustomPct: number | undefined = AppStorage.get<number>('gameInsetCustomPct');
     const customPct: number = clampGameInsetPercent(storedCustomPct !== undefined ? storedCustomPct : 0);
-    const effectiveGameInsets: SafeInsetsPx = computeGameSafeInsets(
-      merged,
+    const storedLiftPct: number | undefined = AppStorage.get<number>('gameLiftPct');
+    const liftPct: number = clampGameLiftPercent(storedLiftPct !== undefined ? storedLiftPct : 0);
+    const sideRatio: number = computeGameControlSideRatio(
       this.windowWidthPx,
       this.windowHeightPx,
       mode,
       customPct
     );
-    inotia4Shell.setSafeInsets(
-      effectiveGameInsets.left,
-      effectiveGameInsets.top,
-      effectiveGameInsets.right,
-      effectiveGameInsets.bottom
-    );
-    AppStorage.setOrCreate<SafeInsetsPx>('safeInsetsPx', merged);
-    AppStorage.setOrCreate<SafeInsetsPx>('effectiveGameInsetsPx', effectiveGameInsets);
+    const liftRatio: number = liftPct / 100;
+    inotia4Shell.setPlayControlOffsets(sideRatio, liftRatio);
+    const sidePctDisplay: number = Math.round(sideRatio * 100);
     const statusText: string =
-      `Game Inset: ${gameInsetModeLabel(mode)} (L=${effectiveGameInsets.left} R=${effectiveGameInsets.right})`;
+      `Controls: ${gameInsetModeLabel(mode)} (Side=${sidePctDisplay}% Lift=${liftPct}%)`;
     AppStorage.setOrCreate<string>('gameInsetStatusText', statusText);
     try {
       const defDisplay: display.Display = display.getDefaultDisplaySync();
@@ -151,10 +153,9 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate<number>('displayDensity', 3);
     }
     hilog.info(HILOG_DOMAIN, HILOG_TAG,
-      'SafeInsets updated: sys=(L=%{public}d T=%{public}d R=%{public}d B=%{public}d) game=(L=%{public}d R=%{public}d mode=%{public}s pct=%{public}d win=%{public}dx%{public}d)',
+      'SafeInsets updated: sys=(L=%{public}d T=%{public}d R=%{public}d B=%{public}d) controls=(mode=%{public}s side=%{public}d%% lift=%{public}d%% win=%{public}dx%{public}d)',
       merged.left, merged.top, merged.right, merged.bottom,
-      effectiveGameInsets.left, effectiveGameInsets.right,
-      gameInsetModeLabel(mode), customPct,
+      gameInsetModeLabel(mode), sidePctDisplay, liftPct,
       this.windowWidthPx, this.windowHeightPx);
   }
 
@@ -227,8 +228,8 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<StagingUiState>(STAGING_UI_STATE_KEY, createDefaultStagingUiState());
     AppStorage.setOrCreate<number>('gameInsetMode', GAME_INSET_16_9);
     AppStorage.setOrCreate<number>('gameInsetCustomPct', 0);
-    AppStorage.setOrCreate<SafeInsetsPx>('effectiveGameInsetsPx', { left: 0, top: 0, right: 0, bottom: 0 });
-    AppStorage.setOrCreate<string>('gameInsetStatusText', 'Game Inset: 16:9 (L=0 R=0)');
+    AppStorage.setOrCreate<number>('gameLiftPct', 0);
+    AppStorage.setOrCreate<string>('gameInsetStatusText', 'Controls: 16:9 (Side=0% Lift=0%)');
     this.context.eventHub.on(RETRY_STAGING_EVENT, this.retryStagingHandler);
     this.context.eventHub.on(DISCLAIMER_DISMISSED_EVENT, this.disclaimerDismissedHandler);
     this.context.eventHub.on(GAME_INSET_CONFIG_CHANGED_EVENT, this.gameInsetConfigChangedHandler);

@@ -28,6 +28,7 @@ add_library(inotia4_core STATIC
     bridge/audio/sound_router.cpp
     runtime/event_ring_buffer.cpp
     runtime/frame_pacing.cpp
+    runtime/play_control_layout.cpp
     runtime/game_controller.cpp
 )
 target_include_directories(inotia4_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

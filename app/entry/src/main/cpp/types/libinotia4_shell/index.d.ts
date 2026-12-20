@@ -18,6 +18,7 @@ declare namespace inotia4Shell {
   export const pollTextInputRequest: () => string;
   export const submitTextInputResult: (requestId: number, confirmed: boolean, text: string) => boolean;
   export const setSafeInsets: (left: number, top: number, right: number, bottom: number) => void;
+  export const setPlayControlOffsets: (sideRatio: number, liftRatio: number) => void;
   export const pushBackKeyEvent: () => boolean;
   export const pollExitPrompt: () => string;
   export const submitExitPromptResult: (requestId: number, confirmed: boolean) => boolean;

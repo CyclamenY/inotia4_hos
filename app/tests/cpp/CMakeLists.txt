@@ -30,6 +30,7 @@ add_library(inotia4_core STATIC
     "${INOTIA4_CPP_ROOT}/bridge/audio/sound_router.cpp"
     "${INOTIA4_CPP_ROOT}/runtime/event_ring_buffer.cpp"
     "${INOTIA4_CPP_ROOT}/runtime/frame_pacing.cpp"
+    "${INOTIA4_CPP_ROOT}/runtime/play_control_layout.cpp"
     "${INOTIA4_CPP_ROOT}/runtime/game_controller.cpp"
 )
 target_include_directories(inotia4_core PUBLIC "${INOTIA4_CPP_ROOT}")
@@ -69,6 +70,7 @@ add_executable(inotia4_core_tests
     audio_stub_test.cpp
     audio_mixer_test.cpp
     frame_pacing_test.cpp
+    play_control_layout_test.cpp
     runtime_test.cpp
 )
 target_link_libraries(inotia4_core_tests PRIVATE

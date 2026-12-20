@@ -475,6 +475,28 @@ napi_value SetSafeInsets(napi_env env, napi_callback_info info) {
     return nullptr;
 }
 
+napi_value SetPlayControlOffsets(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2]{};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    if (argc < 2) {
+        return nullptr;
+    }
+    double sideRatio = 0.0;
+    double liftRatio = 0.0;
+    if (napi_get_value_double(env, args[0], &sideRatio) != napi_ok || !std::isfinite(sideRatio)) {
+        sideRatio = 0.0;
+    }
+    if (napi_get_value_double(env, args[1], &liftRatio) != napi_ok || !std::isfinite(liftRatio)) {
+        liftRatio = 0.0;
+    }
+    g_runtimeHost.SetPlayControlOffsets(inotia4::runtime::PlayControlOffsets{
+        static_cast<float>(sideRatio),
+        static_cast<float>(liftRatio),
+    });
+    return nullptr;
+}
+
 napi_value PushBackKeyEvent(napi_env env, napi_callback_info /*info*/) {
     return CreateNapiBool(env, g_runtimeHost.PushBackKeyEvent());
 }
@@ -555,6 +577,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"pollTextInputRequest", nullptr, PollTextInputRequest, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitTextInputResult", nullptr, SubmitTextInputResult, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setSafeInsets", nullptr, SetSafeInsets, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setPlayControlOffsets", nullptr, SetPlayControlOffsets, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pushBackKeyEvent", nullptr, PushBackKeyEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pollExitPrompt", nullptr, PollExitPrompt, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitExitPromptResult", nullptr, SubmitExitPromptResult, nullptr, nullptr, nullptr, napi_default, nullptr},

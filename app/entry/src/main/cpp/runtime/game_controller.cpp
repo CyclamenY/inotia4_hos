@@ -334,6 +334,8 @@ bool GameController::Boot(
     entrypoints_.CWrapperKernelNativeStartClet(runtime);
     RecordStep("CWrapperKernel.nativeStartClet", traceCallback);
 
+    playControlLayout_.Bind(symbolLookup);
+
     state_ = GameLifecycleState::kRunning;
     return true;
 }
@@ -351,6 +353,7 @@ bool GameController::TickFrame() {
     if (audio_ != nullptr) {
         audio_->Tick();
     }
+    playControlLayout_.Apply(playControlOffsets_);
     entrypoints_.CWrapperKernelNativeProcess(*runtime_);
     frameCount_.fetch_add(1, std::memory_order_relaxed);
     return true;
@@ -362,6 +365,11 @@ void GameController::NotifyRenderRequested() {
 
 bool GameController::ConsumeRenderRequested() {
     return renderRequested_.exchange(false, std::memory_order_acq_rel);
+}
+
+void GameController::SetPlayControlOffsets(const PlayControlOffsets& offsets) {
+    playControlOffsets_ = ClampPlayControlOffsets(offsets);
+    NotifyRenderRequested();
 }
 
 void GameController::SetSafeInsets(const SafeInsets& insets) {
@@ -483,6 +491,7 @@ void GameController::OnDestroy() {
     }
 
     ReleaseGlobalRefs();
+    playControlLayout_.Reset();
     if (soundRouter_) {
         soundRouter_->Detach();
     }

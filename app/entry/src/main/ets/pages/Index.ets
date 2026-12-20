@@ -10,6 +10,7 @@ import {
 } from '../common/RawfileBundleUtils';
 import {
   clampGameInsetPercent,
+  clampGameLiftPercent,
   DISCLAIMER_DISMISSED_EVENT,
   DISCLAIMER_DURATION_MS,
   ExitButtonPair,
@@ -21,6 +22,7 @@ import {
   GAME_INSET_CUSTOM,
   GAME_INSET_CUSTOM_MAX_PERCENT,
   GAME_INSET_OFF,
+  GAME_LIFT_MAX_PERCENT,
   gameInsetModeLabel,
   parseExitButtons,
   pxToVpSafe,
@@ -80,9 +82,10 @@ interface NativeExitPrompt {
 @Component
 struct Index {
   @StorageProp('safeInsetsPx') safeInsetsPx: SafeInsetsPx = { left: 0, top: 0, right: 0, bottom: 0 };
-  @StorageProp('gameInsetStatusText') gameInsetStatusText: string = 'Game Inset: 16:9 (L=0 R=0)';
+  @StorageProp('gameInsetStatusText') gameInsetStatusText: string = 'Controls: 16:9 (Side=0% Lift=0%)';
   @StorageProp('gameInsetMode') gameInsetMode: number = GAME_INSET_16_9;
   @StorageProp('gameInsetCustomPct') gameInsetCustomPct: number = 0;
+  @StorageProp('gameLiftPct') gameLiftPct: number = 0;
   @StorageProp('displayDensity') displayDensity: number = 3;
   @StorageProp(STAGING_UI_STATE_KEY) stagingUiState: StagingUiState = createDefaultStagingUiState();
   @State shellStatus: string = 'Waiting for XComponent surface...';
@@ -258,6 +261,15 @@ struct Index {
     }
     AppStorage.setOrCreate<number>('gameInsetCustomPct', clampedPct);
     AppStorage.setOrCreate<number>('gameInsetMode', GAME_INSET_CUSTOM);
+    this.emitGameInsetConfigChanged();
+  }
+
+  private updateGameLiftPct(rawPercent: number): void {
+    const clampedPct: number = clampGameLiftPercent(rawPercent);
+    if (this.gameLiftPct === clampedPct) {
+      return;
+    }
+    AppStorage.setOrCreate<number>('gameLiftPct', clampedPct);
     this.emitGameInsetConfigChanged();
   }
 
@@ -650,6 +662,27 @@ struct Index {
                 .blockColor('#FFFFFF')
                 .onChange((value: number, _mode: SliderChangeMode) => {
                   this.updateGameInsetCustomPct(value);
+                })
+            }
+            .alignItems(VerticalAlign.Center)
+            Row({ space: 8 }) {
+              Text(`Lift: ${this.gameLiftPct}%`)
+                .fontSize(11)
+                .fontColor('#D0D5DD')
+                .width(78)
+              Slider({
+                value: this.gameLiftPct,
+                min: 0,
+                max: GAME_LIFT_MAX_PERCENT,
+                step: 1,
+                style: SliderStyle.OutSet
+              })
+                .width(156)
+                .selectedColor('#1570EF')
+                .trackColor('#344054')
+                .blockColor('#FFFFFF')
+                .onChange((value: number, _mode: SliderChangeMode) => {
+                  this.updateGameLiftPct(value);
                 })
             }
             .alignItems(VerticalAlign.Center)

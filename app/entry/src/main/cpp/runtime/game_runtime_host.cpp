@@ -159,6 +159,8 @@ bool GameRuntimeHost::EnsureStartedOnRenderThread(int32_t width, int32_t height)
         std::lock_guard<std::mutex> lock(stateMutex_);
         cfg.safeInsets = pendingSafeInsets_;
         pendingSafeInsetsDirty_ = false;
+        controller_.SetPlayControlOffsets(pendingPlayControlOffsets_);
+        pendingPlayControlOffsetsDirty_ = false;
     }
     cfg.fontBufferWidth = std::max<int32_t>(2048, width);
     cfg.fontBufferHeight = std::max<int32_t>(1024, height);
@@ -206,6 +208,8 @@ bool GameRuntimeHost::TickFrameOnRenderThread() {
     }
     bool applyInsets = false;
     SafeInsets insets{};
+    bool applyOffsets = false;
+    PlayControlOffsets offsets{};
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         if (pendingSafeInsetsDirty_) {
@@ -213,9 +217,17 @@ bool GameRuntimeHost::TickFrameOnRenderThread() {
             insets = pendingSafeInsets_;
             applyInsets = true;
         }
+        if (pendingPlayControlOffsetsDirty_) {
+            pendingPlayControlOffsetsDirty_ = false;
+            offsets = pendingPlayControlOffsets_;
+            applyOffsets = true;
+        }
     }
     if (applyInsets) {
         controller_.SetSafeInsets(insets);
+    }
+    if (applyOffsets) {
+        controller_.SetPlayControlOffsets(offsets);
     }
     return controller_.TickFrame();
 }
@@ -320,6 +332,15 @@ void GameRuntimeHost::SetSafeInsets(const SafeInsets& insets) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         pendingSafeInsets_ = insets;
         pendingSafeInsetsDirty_ = true;
+    }
+    controller_.NotifyRenderRequested();
+}
+
+void GameRuntimeHost::SetPlayControlOffsets(const PlayControlOffsets& offsets) {
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        pendingPlayControlOffsets_ = ClampPlayControlOffsets(offsets);
+        pendingPlayControlOffsetsDirty_ = true;
     }
     controller_.NotifyRenderRequested();
 }
