@@ -9,10 +9,19 @@ import {
   StagingUiState
 } from '../common/RawfileBundleUtils';
 import {
+  clampGameInsetPercent,
   DISCLAIMER_DISMISSED_EVENT,
   DISCLAIMER_DURATION_MS,
   ExitButtonPair,
   formatTouchLabel,
+  GAME_INSET_16_10,
+  GAME_INSET_16_9,
+  GAME_INSET_3_2,
+  GAME_INSET_CONFIG_CHANGED_EVENT,
+  GAME_INSET_CUSTOM,
+  GAME_INSET_CUSTOM_MAX_PERCENT,
+  GAME_INSET_OFF,
+  gameInsetModeLabel,
   parseExitButtons,
   pxToVpSafe,
   SafeInsetsPx,
@@ -71,6 +80,9 @@ interface NativeExitPrompt {
 @Component
 struct Index {
   @StorageProp('safeInsetsPx') safeInsetsPx: SafeInsetsPx = { left: 0, top: 0, right: 0, bottom: 0 };
+  @StorageProp('gameInsetStatusText') gameInsetStatusText: string = 'Game Inset: 16:9 (L=0 R=0)';
+  @StorageProp('gameInsetMode') gameInsetMode: number = GAME_INSET_16_9;
+  @StorageProp('gameInsetCustomPct') gameInsetCustomPct: number = 0;
   @StorageProp('displayDensity') displayDensity: number = 3;
   @StorageProp(STAGING_UI_STATE_KEY) stagingUiState: StagingUiState = createDefaultStagingUiState();
   @State shellStatus: string = 'Waiting for XComponent surface...';
@@ -223,6 +235,29 @@ struct Index {
     const normalized: number = clampedPct / 100;
     this.uiSharpnessText = `UI CAS: ${normalized.toFixed(2)}`;
     inotia4Shell.setStaticAtlasSharpness(normalized);
+  }
+
+  private emitGameInsetConfigChanged(): void {
+    const hostContext = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (hostContext !== undefined) {
+      hostContext.eventHub.emit(GAME_INSET_CONFIG_CHANGED_EVENT);
+    }
+  }
+
+  private selectGameInsetMode(mode: number): void {
+    AppStorage.setOrCreate<number>('gameInsetMode', mode);
+    this.emitGameInsetConfigChanged();
+    hilog.info(HILOG_DOMAIN, HILOG_TAG, 'Game safe inset preset set: %{public}s', gameInsetModeLabel(mode));
+  }
+
+  private updateGameInsetCustomPct(rawPercent: number): void {
+    const clampedPct: number = clampGameInsetPercent(rawPercent);
+    if (this.gameInsetMode === GAME_INSET_CUSTOM && this.gameInsetCustomPct === clampedPct) {
+      return;
+    }
+    AppStorage.setOrCreate<number>('gameInsetCustomPct', clampedPct);
+    AppStorage.setOrCreate<number>('gameInsetMode', GAME_INSET_CUSTOM);
+    this.emitGameInsetConfigChanged();
   }
 
   private refreshRuntimeStatus(): void {
@@ -509,6 +544,100 @@ struct Index {
                 .backgroundColor('#344054')
                 .onClick(() => {
                   this.updateUiSharpness(25);
+                })
+            }
+            .alignItems(VerticalAlign.Center)
+            Text(this.gameInsetStatusText)
+              .fontSize(11)
+              .fontColor('#A6F4C5')
+            Row({ space: 6 }) {
+              if (this.gameInsetMode === GAME_INSET_OFF) {
+                Button('Off')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_OFF);
+                  })
+              } else {
+                Button('Off')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_OFF);
+                  })
+              }
+              if (this.gameInsetMode === GAME_INSET_16_9) {
+                Button('16:9')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_16_9);
+                  })
+              } else {
+                Button('16:9')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_16_9);
+                  })
+              }
+              if (this.gameInsetMode === GAME_INSET_16_10) {
+                Button('16:10')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_16_10);
+                  })
+              } else {
+                Button('16:10')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_16_10);
+                  })
+              }
+              if (this.gameInsetMode === GAME_INSET_3_2) {
+                Button('3:2')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#1570EF')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_3_2);
+                  })
+              } else {
+                Button('3:2')
+                  .fontSize(11)
+                  .height(28)
+                  .backgroundColor('#344054')
+                  .onClick(() => {
+                    this.selectGameInsetMode(GAME_INSET_3_2);
+                  })
+              }
+            }
+            Row({ space: 8 }) {
+              Text(`Side: ${this.gameInsetCustomPct}%`)
+                .fontSize(11)
+                .fontColor('#D0D5DD')
+                .width(78)
+              Slider({
+                value: this.gameInsetCustomPct,
+                min: 0,
+                max: GAME_INSET_CUSTOM_MAX_PERCENT,
+                step: 1,
+                style: SliderStyle.OutSet
+              })
+                .width(156)
+                .selectedColor('#1570EF')
+                .trackColor('#344054')
+                .blockColor('#FFFFFF')
+                .onChange((value: number, _mode: SliderChangeMode) => {
+                  this.updateGameInsetCustomPct(value);
                 })
             }
             .alignItems(VerticalAlign.Center)

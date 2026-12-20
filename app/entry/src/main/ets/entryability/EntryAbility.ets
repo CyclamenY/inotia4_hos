@@ -6,8 +6,13 @@ import inotia4Shell from 'libinotia4_shell.so';
 import {
   AvoidAreaLike,
   AvoidRectLike,
+  clampGameInsetPercent,
+  computeGameSafeInsets,
   computeSafeInsetsFromAvoidArea,
   DISCLAIMER_DISMISSED_EVENT,
+  GAME_INSET_16_9,
+  GAME_INSET_CONFIG_CHANGED_EVENT,
+  gameInsetModeLabel,
   mergeSafeInsets,
   SafeInsetsPx
 } from '../common/ShellUtils';
@@ -46,6 +51,8 @@ export default class EntryAbility extends UIAbility {
   private cutoutInsets: SafeInsetsPx = { left: 0, top: 0, right: 0, bottom: 0 };
   private systemInsets: SafeInsetsPx = { left: 0, top: 0, right: 0, bottom: 0 };
   private navIndicatorInsets: SafeInsetsPx = { left: 0, top: 0, right: 0, bottom: 0 };
+  private windowWidthPx: number = 0;
+  private windowHeightPx: number = 0;
   private stagingInProgress: boolean = false;
   private stagingDone: boolean = false;
   private disclaimerDone: boolean = false;
@@ -66,6 +73,17 @@ export default class EntryAbility extends UIAbility {
     hilog.info(HILOG_DOMAIN, HILOG_TAG, 'Disclaimer dismissed; checking runtime startup gate');
     this.tryConfigureRuntimeIfAllowed();
   };
+  private readonly gameInsetConfigChangedHandler = (): void => {
+    this.publishMergedSafeInsets();
+  };
+  private readonly windowSizeChangeListener = (size: window.Size): void => {
+    if (size.width <= 0 || size.height <= 0) {
+      return;
+    }
+    this.windowWidthPx = size.width;
+    this.windowHeightPx = size.height;
+    this.publishMergedSafeInsets();
+  };
   private readonly avoidAreaListener = (data: window.AvoidAreaOptions): void => {
     if (data.type === window.AvoidAreaType.TYPE_CUTOUT) {
       this.cutoutInsets = computeSafeInsetsFromAvoidArea(toAvoidAreaLike(data.area), false);
@@ -79,13 +97,53 @@ export default class EntryAbility extends UIAbility {
     }
   };
 
+  private updateWindowSizeFallback(win: window.Window): void {
+    try {
+      const rect: window.Rect = win.getWindowProperties().windowRect;
+      if (rect.width > 0 && rect.height > 0) {
+        this.windowWidthPx = rect.width;
+        this.windowHeightPx = rect.height;
+        return;
+      }
+    } catch {
+      hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to read windowRect');
+    }
+    try {
+      const defDisplay: display.Display = display.getDefaultDisplaySync();
+      this.windowWidthPx = defDisplay.width;
+      this.windowHeightPx = defDisplay.height;
+    } catch {
+      hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to query display dimensions');
+    }
+  }
+
   private publishMergedSafeInsets(): void {
     const merged: SafeInsetsPx = mergeSafeInsets(
       mergeSafeInsets(this.cutoutInsets, this.systemInsets),
       this.navIndicatorInsets
     );
-    inotia4Shell.setSafeInsets(merged.left, merged.top, merged.right, merged.bottom);
+    const storedMode: number | undefined = AppStorage.get<number>('gameInsetMode');
+    const mode: number = storedMode !== undefined ? storedMode : GAME_INSET_16_9;
+    const storedCustomPct: number | undefined = AppStorage.get<number>('gameInsetCustomPct');
+    const customPct: number = clampGameInsetPercent(storedCustomPct !== undefined ? storedCustomPct : 0);
+    const effectiveGameInsets: SafeInsetsPx = computeGameSafeInsets(
+      merged,
+      this.windowWidthPx,
+      this.windowHeightPx,
+      mode,
+      customPct
+    );
+    inotia4Shell.setSafeInsets(
+      effectiveGameInsets.left,
+      effectiveGameInsets.top,
+      effectiveGameInsets.right,
+      effectiveGameInsets.bottom
+    );
     AppStorage.setOrCreate<SafeInsetsPx>('safeInsetsPx', merged);
+    AppStorage.setOrCreate<SafeInsetsPx>('effectiveGameInsetsPx', effectiveGameInsets);
+    const statusText: string =
+      `Game Inset: ${gameInsetModeLabel(mode)} (L=${effectiveGameInsets.left} R=${effectiveGameInsets.right})`;
+    AppStorage.setOrCreate<string>('gameInsetStatusText', statusText);
     try {
       const defDisplay: display.Display = display.getDefaultDisplaySync();
       AppStorage.setOrCreate<number>('displayDensity', defDisplay.densityPixels);
@@ -93,11 +151,15 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate<number>('displayDensity', 3);
     }
     hilog.info(HILOG_DOMAIN, HILOG_TAG,
-      'SafeInsets updated: L=%{public}d T=%{public}d R=%{public}d B=%{public}d',
-      merged.left, merged.top, merged.right, merged.bottom);
+      'SafeInsets updated: sys=(L=%{public}d T=%{public}d R=%{public}d B=%{public}d) game=(L=%{public}d R=%{public}d mode=%{public}s pct=%{public}d win=%{public}dx%{public}d)',
+      merged.left, merged.top, merged.right, merged.bottom,
+      effectiveGameInsets.left, effectiveGameInsets.right,
+      gameInsetModeLabel(mode), customPct,
+      this.windowWidthPx, this.windowHeightPx);
   }
 
   private refreshWindowSafeInsets(win: window.Window): void {
+    this.updateWindowSizeFallback(win);
     try {
       const cutout: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_CUTOUT);
       const sys: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
@@ -163,8 +225,13 @@ export default class EntryAbility extends UIAbility {
     this.hasEnteredBackground = false;
     this.disclaimerDone = false;
     AppStorage.setOrCreate<StagingUiState>(STAGING_UI_STATE_KEY, createDefaultStagingUiState());
+    AppStorage.setOrCreate<number>('gameInsetMode', GAME_INSET_16_9);
+    AppStorage.setOrCreate<number>('gameInsetCustomPct', 0);
+    AppStorage.setOrCreate<SafeInsetsPx>('effectiveGameInsetsPx', { left: 0, top: 0, right: 0, bottom: 0 });
+    AppStorage.setOrCreate<string>('gameInsetStatusText', 'Game Inset: 16:9 (L=0 R=0)');
     this.context.eventHub.on(RETRY_STAGING_EVENT, this.retryStagingHandler);
     this.context.eventHub.on(DISCLAIMER_DISMISSED_EVENT, this.disclaimerDismissedHandler);
+    this.context.eventHub.on(GAME_INSET_CONFIG_CHANGED_EVENT, this.gameInsetConfigChangedHandler);
     this.beginStartupStaging();
   }
 
@@ -173,6 +240,7 @@ export default class EntryAbility extends UIAbility {
     this.abilityDestroyed = true;
     this.context.eventHub.off(RETRY_STAGING_EVENT, this.retryStagingHandler);
     this.context.eventHub.off(DISCLAIMER_DISMISSED_EVENT, this.disclaimerDismissedHandler);
+    this.context.eventHub.off(GAME_INSET_CONFIG_CHANGED_EVENT, this.gameInsetConfigChangedHandler);
     inotia4Shell.onAppDestroy();
   }
 
@@ -200,6 +268,11 @@ export default class EntryAbility extends UIAbility {
         } catch {
           hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to subscribe avoidAreaChange');
         }
+        try {
+          win.on('windowSizeChange', this.windowSizeChangeListener);
+        } catch {
+          hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to subscribe windowSizeChange');
+        }
       }
     });
 
@@ -224,6 +297,11 @@ export default class EntryAbility extends UIAbility {
         this.mainWindow.off('avoidAreaChange', this.avoidAreaListener);
       } catch {
         hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to unsubscribe avoidAreaChange');
+      }
+      try {
+        this.mainWindow.off('windowSizeChange', this.windowSizeChangeListener);
+      } catch {
+        hilog.warn(HILOG_DOMAIN, HILOG_TAG, 'Failed to unsubscribe windowSizeChange');
       }
       this.mainWindow = undefined;
     }

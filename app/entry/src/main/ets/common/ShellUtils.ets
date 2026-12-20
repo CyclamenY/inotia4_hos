@@ -1,5 +1,13 @@
 export const DISCLAIMER_DISMISSED_EVENT: string = 'inotia4_disclaimer_dismissed';
 export const DISCLAIMER_DURATION_MS: number = 2500;
+export const GAME_INSET_CONFIG_CHANGED_EVENT: string = 'inotia4_game_inset_config_changed';
+export const GAME_INSET_OFF: number = 0;
+export const GAME_INSET_16_9: number = 1;
+export const GAME_INSET_16_10: number = 2;
+export const GAME_INSET_3_2: number = 3;
+export const GAME_INSET_CUSTOM: number = 4;
+export const GAME_INSET_CUSTOM_MAX_PERCENT: number = 22;
+export const GAME_INSET_MAX_SIDE_RATIO: number = 0.25;
 
 export interface ViewportRect {
   x: number;
@@ -67,6 +75,77 @@ export function mergeSafeInsets(a: SafeInsetsPx, b: SafeInsetsPx): SafeInsetsPx 
     right: Math.max(clampEdgePx(a.right), clampEdgePx(b.right)),
     bottom: Math.max(clampEdgePx(a.bottom), clampEdgePx(b.bottom))
   };
+}
+
+export function clampGameInsetPercent(percent: number): number {
+  if (!Number.isFinite(percent) || percent <= 0) {
+    return 0;
+  }
+  return Math.min(GAME_INSET_CUSTOM_MAX_PERCENT, Math.round(percent));
+}
+
+export function computeGameSafeInsets(
+  systemInsets: SafeInsetsPx,
+  surfaceWidth: number,
+  surfaceHeight: number,
+  mode: number,
+  customSidePercent: number = 0
+): SafeInsetsPx {
+  const sysLeft: number = clampEdgePx(systemInsets.left);
+  const sysTop: number = clampEdgePx(systemInsets.top);
+  const sysRight: number = clampEdgePx(systemInsets.right);
+  const sysBottom: number = clampEdgePx(systemInsets.bottom);
+  const raw: SafeInsetsPx = { left: sysLeft, top: sysTop, right: sysRight, bottom: sysBottom };
+
+  if (mode === GAME_INSET_OFF ||
+      !Number.isFinite(surfaceWidth) || surfaceWidth <= 0 ||
+      !Number.isFinite(surfaceHeight) || surfaceHeight <= 0) {
+    return raw;
+  }
+
+  let targetSidePx: number = 0;
+  if (mode === GAME_INSET_16_9) {
+    targetSidePx = computeLetterboxViewport(surfaceWidth, surfaceHeight, 16 / 9).x;
+  } else if (mode === GAME_INSET_16_10) {
+    targetSidePx = computeLetterboxViewport(surfaceWidth, surfaceHeight, 16 / 10).x;
+  } else if (mode === GAME_INSET_3_2) {
+    targetSidePx = computeLetterboxViewport(surfaceWidth, surfaceHeight, 3 / 2).x;
+  } else if (mode === GAME_INSET_CUSTOM) {
+    targetSidePx = Math.round(surfaceWidth * clampGameInsetPercent(customSidePercent) / 100);
+  }
+
+  if (targetSidePx <= 0) {
+    return raw;
+  }
+
+  const maxSidePx: number = Math.floor(surfaceWidth * GAME_INSET_MAX_SIDE_RATIO);
+  const cappedTarget: number = Math.min(targetSidePx, maxSidePx);
+  const symmetricSide: number = Math.max(sysLeft, sysRight, cappedTarget);
+  return {
+    left: symmetricSide,
+    top: sysTop,
+    right: symmetricSide,
+    bottom: sysBottom
+  };
+}
+
+export function gameInsetModeLabel(mode: number): string {
+  if (mode === GAME_INSET_OFF) {
+    return 'Off';
+  }
+  if (mode === GAME_INSET_16_9) {
+    return '16:9';
+  }
+  if (mode === GAME_INSET_16_10) {
+    return '16:10';
+  }
+  if (mode === GAME_INSET_3_2) {
+    return '3:2';
+  }
+  if (mode === GAME_INSET_CUSTOM) {
+    return 'Custom';
+  }
+  return 'Off';
 }
 
 export function pxToVpSafe(px: number, densityPixels: number): number {
